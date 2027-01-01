@@ -26,9 +26,8 @@ on Xiaomi's 2025 tablet, built on the vendor's own GKI kernel.
 > stock ROM to get back. Read the whole install section first.
 
 > [!NOTE]
-> The image on the Releases page (v0.1.0, October 2026) is older than this source. It needs
-> HyperOS **OS4.0.5.0**, and the pen, suspend, temperature control and Chinese, Japanese
-> and Korean fonts came later. Build from source (OS4.0.11.0) to get them.
+> The image on the Releases page is **v1.0.0** (January 2027), built by GitHub from this
+> source. It needs HyperOS **OS4.0.11.0.XPZCNXM** underneath.
 
 ---
 
@@ -74,8 +73,7 @@ on Xiaomi's 2025 tablet, built on the vendor's own GKI kernel.
 1. **Unlock the tablet's bootloader** with Xiaomi's *Mi Unlock* tool.
    Xiaomi makes you wait a few days the first time. If you already did this, skip it.
 2. **Check the HyperOS version.** On the tablet open **Settings → About
-   tablet**. For the v0.1.0 image it must say **OS4.0.5.0.XPZCNXM** (an image you
-   build yourself: OS4.0.11.0.XPZCNXM). If it says something else,
+   tablet**. It must say **OS4.0.11.0.XPZCNXM**. If it says something else,
    first install that version with Xiaomi's *fastboot ROM* for the Pad 8
    (`yupei`, China) and its `flash_all` script.
 3. You need a **computer** (Windows, Mac or Linux) and a **USB-C cable**.
