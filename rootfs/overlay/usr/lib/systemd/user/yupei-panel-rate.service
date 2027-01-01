@@ -1,0 +1,12 @@
+[Unit]
+Description=Built-in panel refresh: full rate, 120 Hz for the pen
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/lib/yupei/panel-rate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

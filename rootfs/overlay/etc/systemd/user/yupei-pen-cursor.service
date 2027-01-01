@@ -1,0 +1,12 @@
+[Unit]
+Description=Dot cursor while the pen hovers
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/lib/yupei/pen-cursor
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

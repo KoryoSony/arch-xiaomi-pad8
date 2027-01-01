@@ -1,0 +1,6 @@
+[Unit]
+Description=Low priority Xiaomi Pad 8 maintenance services
+
+[Slice]
+CPUAccounting=yes
+CPUWeight=10

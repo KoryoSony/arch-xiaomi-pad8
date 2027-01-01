@@ -1,0 +1,12 @@
+[Unit]
+Description=Pad 8 Qualcomm GPU collapse and CPU input tuning
+After=yupei-power-tuning.service systemd-modules-load.service
+Wants=yupei-power-tuning.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/yupei/qcom-power-tune
+
+[Install]
+WantedBy=multi-user.target

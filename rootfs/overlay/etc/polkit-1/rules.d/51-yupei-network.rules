@@ -1,0 +1,12 @@
+// A session without a logind seat: polkit doesn't see its user as
+// "active" and refuses what every desktop user may do: switch Wi-Fi, scan, join a
+// network. Give the tablet's own users those rights (NetworkManager's defaults for
+// an active local user), and nothing more: no host name, no global DNS.
+polkit.addRule(function(action, subject) {
+    var ok = ["enable-disable-network", "enable-disable-wifi", "network-control",
+              "wifi.scan", "settings.modify.own", "settings.modify.system"];
+    var p = "org.freedesktop.NetworkManager.";
+    if (action.id.indexOf(p) == 0 && ok.indexOf(action.id.substring(p.length)) >= 0 &&
+        subject.isInGroup("wheel"))
+        return polkit.Result.YES;
+});

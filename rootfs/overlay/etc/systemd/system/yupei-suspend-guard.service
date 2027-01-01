@@ -1,0 +1,12 @@
+[Unit]
+Description=Disable suspend if the last one never resumed
+After=local-fs.target
+Before=yupei-autosleep.service systemd-logind.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/yupei/suspend-guard
+
+[Install]
+WantedBy=multi-user.target

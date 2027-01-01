@@ -34,18 +34,22 @@ struct tp_frame_hdr { int64_t time_ns; uint64_t frame_cnt; int32_t fod_pressed, 
 int main(int argc, char **argv)
 {
 	int secs = argc > 1 ? atoi(argv[1]) : 15;
+	if (secs < 1 || secs > 30) { fprintf(stderr, "seconds must be 1..30\n"); return 1; }
 	int fd = open("/dev/xiaomi-touch", O_RDWR | O_CLOEXEC);
 	if (fd < 0) { perror("/dev/xiaomi-touch"); return 1; }
-	if (ioctl(fd, _IO('T', SELECT_TOUCH_ID), 0) < 0) perror("SELECT_TOUCH_ID");
+	if (ioctl(fd, _IO('T', SELECT_TOUCH_ID), 0) < 0) { perror("SELECT_TOUCH_ID"); return 1; }
 	hardware_param_t hp = {0};
-	if (ioctl(fd, _IOR('T', HARDWARE_PARAM_CMD, hardware_param_t), &hp) < 0) perror("HARDWARE_PARAM");
+	if (ioctl(fd, _IOR('T', HARDWARE_PARAM_CMD, hardware_param_t), &hp) < 0) { perror("HARDWARE_PARAM"); return 1; }
 	printf("hw: res %ux%u rx %u tx %u srf %u frame pages %u bufs %u raw pages %u bufs %u cfg '%s' fw '%s'\n",
 	       hp.x_resolution, hp.y_resolution, hp.rx_num, hp.tx_num, hp.super_resolution_factor,
 	       hp.frame_data_page_size, hp.frame_data_buf_size, hp.raw_data_page_size, hp.raw_data_buf_size,
 	       hp.config_file_name, hp.fw_version);
 	size_t fsz = (size_t)hp.frame_data_page_size * 4096, total = fsz * hp.frame_data_buf_size;
-	if (!total) { fprintf(stderr, "no frame buffer\n"); return 1; }
-	ioctl(fd, _IO('T', SELECT_MMAP_CMD), 1);
+	if (fsz < sizeof(struct tp_frame_hdr) + 64 + 2 * 3 * 3 ||
+	    !hp.frame_data_buf_size || total / hp.frame_data_buf_size != fsz) {
+		fprintf(stderr, "invalid frame buffer geometry\n"); return 1;
+	}
+	if (ioctl(fd, _IO('T', SELECT_MMAP_CMD), 1) < 0) { perror("SELECT_MMAP"); return 1; }
 	uint8_t *ring = mmap(0, total, PROT_READ, MAP_SHARED, fd, 0);
 	if (ring == MAP_FAILED) { perror("mmap frames"); return 1; }
 
@@ -55,18 +59,25 @@ int main(int argc, char **argv)
 	int frames = 0, cols = 0, rows = 0, nrec = 0, maxrec = secs * 130;
 	int16_t *rec = malloc((size_t)maxrec * 256 * 64 * 2);
 	int *rec_sec = malloc(sizeof(int) * maxrec);
+	if (!rec || !rec_sec) { perror("capture allocation"); return 1; }
 	time_t start = time(0), end = start + secs;
 	while (time(0) < end && nrec < maxrec) {
 		struct pollfd p = { .fd = fd, .events = POLLPRI };
-		poll(&p, 1, 200);
+		int pr = poll(&p, 1, 200);
+		if (pr < 0 || (pr > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL))))
+			break;
 		int idx;
 		while (nrec < maxrec && (idx = ioctl(fd, _IO('T', GET_FRAME_DATA_INDEX), 0)) >= 0) {
+			if ((unsigned)idx >= hp.frame_data_buf_size) { fprintf(stderr, "invalid frame index\n"); return 1; }
 			uint8_t *raw = ring + (size_t)idx * fsz + sizeof(struct tp_frame_hdr);
 			frames++;
 			if (raw[56] != 3)
 				continue;
 			int c = raw[48], r = raw[49];
-			if (!c || !r || c * r > 256 * 64)
+			if (c < 3 || r < 3 || c * r > 256 * 64 ||
+			    sizeof(struct tp_frame_hdr) + 64 + (size_t)c * r * 2 > fsz)
+				continue;
+			if (nrec && (c != cols || r != rows))
 				continue;
 			cols = c; rows = r;
 			memcpy(rec + (size_t)nrec * c * r, raw + 64, (size_t)c * r * 2);
@@ -79,6 +90,7 @@ int main(int argc, char **argv)
 		return 1;
 	int16_t *col = malloc(sizeof(int16_t) * nrec);
 	int32_t *base = malloc(sizeof(int32_t) * n);
+	if (!col || !base) { perror("analysis allocation"); return 1; }
 	for (int i = 0; i < n; i++) {   // median via counting sort window
 		for (int f = 0; f < nrec; f++) col[f] = rec[(size_t)f * n + i];
 		// insertion-free median: nth_element by partial selection

@@ -1,0 +1,55 @@
+#!/bin/sh
+# Apply only controls exposed by the installed Qualcomm modules. The vendor
+# post-boot script runs first and retains its core_ctl and memory-bus tuning.
+set -u
+
+write() {
+    [ -w "$1" ] || return 0
+    # Already set (e.g. KGSL's force_* knobs are 0 and refuse any write here).
+    [ "$(cat "$1" 2>/dev/null)" = "$2" ] && return 0
+    # Some KGSL knobs are writable but unsupported on this GPU (EOPNOTSUPP).
+    { printf '%s\n' "$2" > "$1"; } 2>/dev/null || echo "qcom-power-tune: $1 not supported here" >&2
+}
+
+G=/sys/class/kgsl/kgsl-3d0
+# idle_timer is in milliseconds (stock: 80). 30 s against 80 ms made no difference at rest
+# (1.60 W both, 2026-12-26): IFPC switches the GPU off in between. Keep IFPC/nap/power collapse enabled;
+# avoid holding the GPU clock, bus or rail on after a frame completes.
+write "$G/ifpc" 1
+write "$G/idle_timer" 30000
+write "$G/force_no_nap" 0
+write "$G/force_clk_on" 0
+write "$G/force_bus_on" 0
+write "$G/force_rail_on" 0
+write "$G/pwrscale" 1
+
+# Touch input boost is set by power-tuning (all clusters, 150 ms) and the
+# frame-flow boost by gpu-power; nothing here, so the two do not fight.
+
+# schedutil has rate_limit_us; WALT's governor has different controls.
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -r "$p/scaling_governor" ] || continue
+    read -r governor < "$p/scaling_governor"
+    [ "$governor" = schedutil ] || continue
+    write "$p/schedutil/rate_limit_us" 5000
+done
+
+# The vendor script sets core_ctl's load thresholds. Keep those thresholds;
+# park the two largest clusters 500 ms after the load disappears. (100 ms
+# parked them between the steps of one interaction, and unparking takes a
+# core_ctl evaluation window: visible hitches when opening apps.)
+for cpu in 5 7; do
+    write "/sys/devices/system/cpu/cpu$cpu/core_ctl/offline_delay_ms" 500
+done
+
+# UFS storage power, as Xiaomi's init sets it (init.target.rc): clock gating,
+# clock scaling and auto-hibernate after 5 ms idle (value in microseconds).
+U=/sys/bus/platform/devices/1d84000.ufshc
+write "$U/clkgate_enable" 1
+write "$U/clkscale_enable" 1
+write "$U/auto_hibern8" 5000
+
+for attr in ifpc idle_timer pwrscale min_pwrlevel; do
+    [ -r "$G/$attr" ] && echo "$attr=$(cat "$G/$attr")"
+done
+exit 0

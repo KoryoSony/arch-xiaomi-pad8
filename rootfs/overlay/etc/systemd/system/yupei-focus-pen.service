@@ -1,0 +1,11 @@
+[Unit]
+Description=Xiaomi Focus Pen Pro (snap-on state, pairing, pinch air mouse)
+After=dbus.service bluetooth.service
+
+[Service]
+ExecStart=/usr/lib/yupei/focus-pen
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

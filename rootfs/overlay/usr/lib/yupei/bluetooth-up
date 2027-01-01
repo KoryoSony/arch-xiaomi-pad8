@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Brings up the WCN7750's Bluetooth core (Qualcomm "Orne", on /dev/ttyHS0).
 # There is no serdev node for it (Android's own stack drives the UART), so it
 # is attached with btattach and our hci_uart/btqca patches (kernel/patches):
@@ -19,7 +19,8 @@
 # the names Linux uses (/lib/firmware/qca/hmtbtfw10.tlv, hmtnv10.bin).
 # Power comes from Xiaomi's btpower driver through the bt_power rfkill. The
 # core keeps its last UART speed over a power toggle (shared rails with
-# Wi-Fi, even over a reboot), so 3 Mbps is tried first, then 115200.
+# Wi-Fi, even over a reboot); after the power cycle in attach() it has always
+# answered at 115200 lately, so that is tried first, then 3 Mbps.
 set -u
 FW=/vendor/bt_firmware/image
 Q=/lib/firmware/qca
@@ -31,28 +32,74 @@ addr=$(od -An -tx1 -N6 /mnt/vendor/persist/bluetooth/.bt_nv.bin 2>/dev/null | tr
        sed 's/../&:/g; s/:$//' | tr a-f A-F)
 modprobe btqca
 modprobe hci_uart
+# Profiles: bluetoothd opens these sockets at start and does not retry, and
+# they were not autoloaded: no hands-free (RFCOMM) or keyboards/mice (HIDP).
+modprobe -a rfcomm hidp 2>/dev/null
 [ -n "$addr" ] && echo "$addr" > /sys/module/btqca/parameters/bdaddr
 echo Y > /sys/module/btqca/parameters/nosleep
 echo wcn7850 > /sys/module/hci_uart/parameters/qca_soc
 echo N > /sys/module/hci_uart/parameters/qca_ibs
 echo N > /sys/module/hci_uart/parameters/qca_memdump
 UART=$(readlink -f /sys/class/tty/ttyHS0/device)
+# Stopped (e.g. before suspend): release the UART. Its "on" runtime-PM vote
+# makes the kernel refuse to suspend ("msm_geni_serial ... returns -16").
+stop() {
+    [ -n "${pid:-}" ] && kill $pid 2>/dev/null && wait $pid 2>/dev/null
+    echo auto > "$UART/power/control" 2>/dev/null
+    exit 0
+}
+trap stop TERM INT
 
 # bt_power is the chip's power switch, and it is a "bluetooth" rfkill: GNOME's
 # Bluetooth toggle (and systemd-rfkill's restored state) block it together
-# with hci0, which powers the chip off. So follow it: attach while it is
-# unblocked, detach when it gets blocked, attach again (fresh firmware load)
-# when it is unblocked.
+# with hci0. Powering the chip off that way made hci0 vanish, so GNOME hid
+# its Bluetooth toggle and Bluetooth could never be switched on again. So
+# bt_power stays unblocked (the chip powered, the radio idle) and any block
+# of it is moved onto hci0's own rfkill: bluetoothd then turns the radio off
+# and GNOME still shows the toggle, which unblocks both.
+# Only hci0's state is the user's choice. bt_power is blocked by its driver at
+# every boot and by the power cycles below, so it must not be read as "off".
+# systemd-rfkill restores hci0 from $SAVED whenever hci0 appears, but it drops
+# a change that is less than ~5 s old when hci0 goes away, as it does when we
+# attach afresh: Bluetooth went off again right after being switched on. So
+# the choice is written there by this script too.
+SAVED=/var/lib/systemd/rfkill/platform-$(basename "$UART"):bluetooth
+saved_off() { local v; read -r v < "$SAVED" 2>/dev/null; [ "${v:-0}" = 1 ]; }
+save() { mkdir -p "${SAVED%/*}"; echo "$1" > "$SAVED"; }
 BTP=$(for r in /sys/class/rfkill/rfkill*; do [ "$(cat $r/name)" = bt_power ] && echo $r; done | head -1)
 blocked() { local v; read -r v < $BTP/soft 2>/dev/null; [ "$v" = 1 ]; }
+hci_rfkill() { local r; for r in /sys/class/bluetooth/hci0/rfkill*; do [ -e "$r/soft" ] && { echo $r; return; }; done; }
+# Waits for the next change of a radio switch, 30 s at most, without polling:
+# this loop runs all day.
+exec 8< <(exec rfkill event 2>/dev/null)
+next_event() {
+    read -r -t 30 -u 8 _
+    case $? in 0) while read -r -t 0.3 -u 8 _; do :; done ;; 1) sleep 2 ;; esac   # 1: rfkill ended
+}
 
 attach() {   # power-cycles the chip and attaches; sets $pid
-    for speed in 3000000 115200 3000000 115200; do
-        blocked && return 1
+    # Sometimes the core answers on neither speed right after a detach:
+    # alternate, with a longer power-off on later tries.
+    n=0
+    for speed in 115200 3000000 115200 3000000 115200 3000000; do
+        n=$((n + 1))
         echo auto > "$UART/power/control"
-        echo 1 > $BTP/soft; sleep 2; echo 0 > $BTP/soft; sleep 1
+        echo 1 > $BTP/soft; sleep $((n < 3 ? 2 : 5))
+        # "rfkill unblock" also clears the kernel's default for new bluetooth
+        # switches, which bt_power's blocked state had set and hci0 would get.
+        [ $off = 1 ] || rfkill unblock bluetooth
+        echo 0 > $BTP/soft; sleep 1
         btattach -B /dev/ttyHS0 -P qca -S $speed &
         pid=$!
+        # Hold the UART awake for the firmware download too, as soon as the
+        # open has resumed it: on "auto" it suspended in the pause before the
+        # NVM file (150 ms autosuspend), and the download then timed out
+        # ("QCA Failed to download NVM (-110)"), costing a full retry cycle.
+        for i in $(seq 20); do
+            ls -l /proc/$pid/fd 2>/dev/null | grep -q ttyHS0 && break
+            sleep 0.05
+        done
+        echo on > "$UART/power/control"
         for i in $(seq 15); do
             sleep 1
             if btmgmt info 2>/dev/null | grep -q '^hci0:'; then
@@ -68,15 +115,44 @@ attach() {   # power-cycles the chip and attaches; sets $pid
     return 1
 }
 
+off=0
+saved_off && off=1
 while :; do
-    while blocked; do sleep 3; done
+    save $off   # what systemd-rfkill gives the new hci0
     if attach; then
-        # up: wait until Bluetooth is switched off or btattach goes away
-        while ! blocked && kill -0 $pid 2>/dev/null; do sleep 3; done
-        echo "bluetooth-up: switched off, detaching"
+        if [ $off = 1 ] && r=$(hci_rfkill) && [ -n "$r" ]; then
+            echo 1 > $r/soft
+            echo "bluetooth-up: Bluetooth was switched off: radio off, controller kept"
+        fi
+        # The QCA setup cannot bring the controller back after hci0 was
+        # closed (radio off): powering on then fails. So when the radio is
+        # switched on again, attach afresh (power cycle + firmware, ~5 s).
+        was_off=$off
+        while kill -0 $pid 2>/dev/null; do
+            if blocked; then
+                r=$(hci_rfkill)
+                [ -n "$r" ] && echo 1 > $r/soft
+                echo 0 > $BTP/soft
+            fi
+            r=$(hci_rfkill)
+            v=0; read -r v < "$r/soft" 2>/dev/null
+            if [ "$v" = 1 ]; then
+                [ $was_off = 1 ] || save 1
+                was_off=1
+            elif [ $was_off = 1 ]; then
+                echo "bluetooth-up: switched on, attaching afresh"
+                save 0
+                was_off=0
+                break
+            fi
+            next_event
+        done
         kill $pid 2>/dev/null; wait $pid 2>/dev/null
         echo auto > "$UART/power/control"
+        off=$was_off   # btattach died on its own: keep the choice
+        sleep 1
     else
-        blocked || { echo "bluetooth-up: giving up"; exit 1; }
+        echo "bluetooth-up: giving up"
+        exit 1
     fi
 done

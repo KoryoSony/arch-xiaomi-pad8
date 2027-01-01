@@ -1,0 +1,12 @@
+[Unit]
+Description=CPU clock floors while the tablet is used
+After=qcom-power-tune.service
+Wants=qcom-power-tune.service
+
+[Service]
+ExecStart=/usr/local/bin/yupei-input-boost
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

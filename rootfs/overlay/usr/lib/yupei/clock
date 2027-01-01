@@ -1,0 +1,27 @@
+#!/bin/sh
+# Wall clock across reboots. The PMIC RTC counts from an arbitrary epoch and
+# cannot be set (Android keeps an offset to it too), so without network time
+# every boot started in 1970 or at the last saved time. Store real time minus
+# RTC time, and restore the clock from it at boot.
+#   clock restore   early at boot
+#   clock save      after network time sync, periodically, at shutdown
+set -u
+RTC=/sys/class/rtc/rtc0/since_epoch
+F=/var/lib/yupei/rtc-offset
+rtc=$(cat $RTC 2>/dev/null) || exit 0
+case "${1:-}" in
+restore)
+    off=$(cat $F 2>/dev/null) || exit 0
+    case $off in ''|*[!0-9-]*) exit 0;; esac
+    t=$((rtc + off))
+    # Only move forward (systemd already set at least its build/timesync time).
+    [ $t -gt "$(date +%s)" ] && date -s "@$t" > /dev/null && echo "clock: restored $(date)"
+    ;;
+save)
+    now=$(date +%s)
+    # Don't save a clock that was never synced or restored (before 2026).
+    [ "$now" -gt 1767225600 ] || exit 0
+    mkdir -p /var/lib/yupei
+    echo $((now - rtc)) > $F.tmp && mv $F.tmp $F
+    ;;
+esac

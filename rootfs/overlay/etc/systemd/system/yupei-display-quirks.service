@@ -1,7 +1,7 @@
 [Unit]
 Description=Hide the display engine's writeback connectors from compositors
 After=systemd-modules-load.service
-Before=display-manager.service gdm.service yupei-desktop.service
+Before=display-manager.service gdm.service sddm.service yupei-desktop.service
 
 [Service]
 Type=oneshot

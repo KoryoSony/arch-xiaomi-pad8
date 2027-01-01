@@ -1,0 +1,137 @@
+#!/bin/bash
+# Phone-style automatic suspend (s2idle) for the Xiaomi Pad 8.
+#
+# Suspends once the panel has been off for a while: after a power-key tap,
+# GNOME's idle blank, or the folio cover (/run/yupei/lid-closed, sooner).
+# Stays awake while
+#   - something holds a logind "sleep" block inhibitor (GNOME takes one for
+#     e.g. file copies and video calls, systemd-inhibit for scripts),
+#   - audio is playing (a PipeWire sink RUNNING: music keeps playing with the panel
+#     off, as on Android with a screen-off media session),
+#   - somebody is logged in over SSH through the USB cable. With the cover closed
+#     the cable alone is no reason (7 h awake on 2026-12-28), and neither is
+#     a login over Wi-Fi (65 min on 2026-12-30: a forgotten terminal window),
+#   - a computer is on the cable and the cover is open: the sleep hook leaves USB on
+#     then, and dwc3 refuses every suspend (-EBUSY). 37 tries in a row on 2027-01-01,
+#     each one restarting Wi-Fi and Bluetooth,
+#   - an external display is connected (docked),
+#   - suspend is disabled (/etc/yupei/no-suspend, see suspend-guard).
+# Wake sources: power key, folio cover, charger plug, RTC (battery check).
+# After an RTC wake (battery check) it sleeps again quickly.
+GRACE=${GRACE:-60}          # s with the panel off before suspending
+LID_GRACE=${LID_GRACE:-10}  # s after the folio cover closed
+RTC_GRACE=${RTC_GRACE:-15}  # s after a battery-check wake
+TICK=5
+SHORT=20                    # s: a sleep shorter than this did not work
+BACKOFF_MAX=600             # s: longest pause after such sleeps
+
+dpms_off() {
+    local d v
+    for d in /sys/class/drm/card*-DSI-*/dpms; do
+        v=; read -r v < "$d" 2>/dev/null
+        [ "$v" = Off ] && return 0
+    done
+    return 1
+}
+
+audio_playing() {
+    /usr/lib/yupei/audio-idle playing
+}
+
+usb_host_connected() {
+    local s v
+    for s in /sys/class/udc/*/state; do
+        v=; read -r v < "$s" 2>/dev/null
+        [ "$v" = configured ] && return 0
+    done
+    return 1
+}
+
+# A login through the cable: the address of the gadget (usb-gadget, networkd),
+# or a link-local one, which ss prints with the interface behind it.
+usb_login() {
+    ss -Htn state established '( sport = :22 )' 2>/dev/null |
+        awk '$3 ~ /^(\[::ffff:)?172\.16\.42\.1\]?:22$/ || $3 ~ /%usb0:22$/ {f = 1} END {exit !f}'
+}
+usb_in_use() { usb_host_connected && { [ ! -e /run/yupei/lid-closed ] || usb_login; }; }
+
+docked() {
+    local s v
+    for s in /sys/class/drm/card*-DP-*/status; do
+        v=; read -r v < "$s" 2>/dev/null
+        [ "$v" = connected ] && return 0
+    done
+    return 1
+}
+
+sleep_blocked() {
+    # MODE column "block" with "sleep" in WHAT.
+    systemd-inhibit --list --no-legend 2>/dev/null | awk '$NF == "block" && /sleep/ {f = 1} END {exit !f}'
+}
+
+# Sleeps without starting a process: this loop runs all day.
+exec 9<> <(:)
+nap() { read -r -t "$1" -u 9 _; }
+
+off_since=
+last=
+short=0      # sleeps in a row that ended at once
+closed=      # when the silent speaker was last closed
+while :; do
+    nap $TICK
+    if [ -e /etc/yupei/no-suspend ] || ! dpms_off; then
+        off_since=
+        last=
+        short=0
+        continue
+    fi
+    read -r now _ < /proc/uptime; now=${now%%.*}
+    # Slept meanwhile (the user's own suspend; uptime counts sleep): start over.
+    # Going straight back collides with Bluetooth starting again (-EBUSY).
+    [ -n "$last" ] && [ $((now - last)) -gt $((TICK + 10)) ] && off_since=
+    last=$now
+    [ -n "$off_since" ] || off_since=$now
+    grace=$GRACE
+    [ -e /run/yupei/lid-closed ] && grace=$LID_GRACE
+    [ -e /run/yupei/rtc-wake ] && grace=$RTC_GRACE
+    # Something keeps waking us: every round restarts Wi-Fi and Bluetooth and
+    # costs far more than staying awake, so wait longer each time.
+    if [ $short -ge 2 ]; then
+        wait=$((30 << (short > 6 ? 5 : short - 2)))
+        [ $wait -gt $BACKOFF_MAX ] && wait=$BACKOFF_MAX
+        [ $grace -lt $wait ] && grace=$wait
+    fi
+    [ $((now - off_since)) -ge "$grace" ] || continue
+    # The ones that start no process first: on a USB cable this runs every 5 s for hours.
+    if usb_in_use || docked || audio_playing || sleep_blocked; then
+        # Awake with the panel off for long: a silent open speaker keeps the DSP awake
+        # (0.2 W). Not sooner: closing and opening it makes the amplifiers pop. Before
+        # a suspend yupei-audio-idle.service closes it.
+        if [ $((now - off_since)) -ge 600 ] && [ $((now - ${closed:-0})) -ge 60 ]; then
+            closed=$now
+            /usr/lib/yupei/audio-idle close
+        fi
+        continue
+    fi
+    echo "autosleep: panel off for $((now - off_since)) s, suspending"
+    rm -f /run/yupei/rtc-wake
+    # The last sleep ended at once: the hook then puts the keyboard to sleep the long way.
+    if [ $short -ge 1 ]; then touch /run/yupei/kbd-retry; else rm -f /run/yupei/kbd-retry; fi
+    mark=$(wc -l < /run/yupei/wake.log 2>/dev/null || echo 0)
+    systemctl suspend || echo "autosleep: suspend refused"
+    # systemctl returns before the sleep: wait for the hook's line in wake.log.
+    # The clock in /proc/uptime counts the time asleep.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        nap 1
+        [ "$(wc -l < /run/yupei/wake.log 2>/dev/null || echo 0)" != "$mark" ] && break
+    done
+    read -r end _ < /proc/uptime; end=${end%%.*}
+    if [ $((end - now)) -lt $SHORT ]; then
+        short=$((short + 1))
+        [ $short -ge 2 ] && echo "autosleep: woken after $((end - now)) s, $short times in a row: $(tail -n1 /run/yupei/wake.log 2>/dev/null)"
+    else
+        short=0
+    fi
+    # Resumed (or refused): start counting again.
+    off_since=
+done

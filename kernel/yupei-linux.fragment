@@ -8,19 +8,26 @@
 #
 # Deliberately NOT enabled, because they change struct layouts or inline
 # helpers that the prebuilt modules were compiled against:
-#   SYSVIPC (task_struct), POSIX_MQUEUE (ipc_namespace), USER_NS / PID_NS
-#   (get/put_*_ns inlines), CGROUP_PIDS / CGROUP_DEVICE (cgroup subsys count),
+#   SYSVIPC (task_struct), POSIX_MQUEUE (ipc_namespace),
+#   CGROUP_PIDS / CGROUP_DEVICE (cgroup subsys count),
 #   NF_TABLES (struct net, sk_buff), VT, DRM_FBDEV_EMULATION.
-# Consequences: no user namespaces (bubblewrap/Flatpak, unprivileged
-# containers), no SysV shm (X11 MIT-SHM falls back), iptables-legacy only.
+# Consequences: no SysV shm (X11 MIT-SHM falls back), iptables-legacy only.
 
-CONFIG_LOCALVERSION="-4k-arch"
+CONFIG_LOCALVERSION="-yupei"
 # CONFIG_LOCALVERSION_AUTO is not set
 
 # Hard requirements for systemd/udev.
 CONFIG_DEVTMPFS=y
 # CONFIG_DEVTMPFS_MOUNT is not set
 CONFIG_FHANDLE=y
+
+# Keep the stock GKI power/scheduler ABI used by Xiaomi's vendor modules.
+CONFIG_PM_SLEEP=y
+CONFIG_SUSPEND=y
+CONFIG_ENERGY_MODEL=y
+CONFIG_UCLAMP_TASK=y
+CONFIG_UCLAMP_TASK_GROUP=y
+CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
 
 # Recommended by systemd; no layout impact.
 CONFIG_TMPFS_XATTR=y
@@ -30,3 +37,13 @@ CONFIG_AUTOFS_FS=m
 # AF_ALG, used by iwd and systemd-homed.
 CONFIG_CRYPTO_USER_API_HASH=m
 CONFIG_CRYPTO_USER_API_SKCIPHER=m
+
+# User and PID namespaces (bubblewrap/Flatpak, glycin, browser sandboxes).
+# No exported struct changes layout with these: struct user_namespace,
+# pid_namespace, nsproxy and cred are unconditional in 6.6. Only inline helpers
+# differ (get/put_user_ns, from_kuid, current_user_ns...). A prebuilt module
+# compiled with them off skips its own refcounts in matched pairs and maps ids
+# 1:1, which is harmless for the vendor drivers. check-kmi.py verifies CRCs.
+# Note: boot_X also runs HyperOS, so Android gets these too.
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y

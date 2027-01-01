@@ -9,15 +9,20 @@
 # Run inside the arm64 build container.
 set -euo pipefail
 . "$(dirname "$0")/../config.sh"
-MESA_REF=${MESA_REF:-main}
+# Pinned: the commit the device-tested build used (out/mesa-yupei.version).
+# Override with MESA_REF=<full commit sha> after testing a newer one.
+MESA_REF=${MESA_REF:-b61ae0073c1846094d4e35ea080be96bdb4a5fde}
 SRC=$WORK/mesa
 PREFIX=/opt/mesa-yupei
 pacman -S --noconfirm --needed meson ninja python-mako python-packaging python-yaml \
     glslang libdrm wayland wayland-protocols libelf zstd expat bison flex \
     libx11 libxext libxfixes libxshmfence libxxf86vm libxrandr spirv-tools \
     python-ply libglvnd >/dev/null
-if [ ! -d "$SRC/.git" ]; then
-    git clone --depth 1 -b "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "$SRC"
+if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$MESA_REF" ]; then
+    rm -rf "$SRC" && mkdir -p "$SRC"
+    git -C "$SRC" init -q
+    git -C "$SRC" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_REF"
+    git -C "$SRC" checkout -q FETCH_HEAD
 fi
 python3 -I "$TOP/mesa/0001-freedreno-add-Adreno-825.patch.py" "$SRC/src/freedreno/common/freedreno_devices.py"
 meson setup --wipe "$WORK/mesa-build" "$SRC" \
@@ -31,4 +36,5 @@ rm -rf "$WORK/mesa-dest"
 DESTDIR="$WORK/mesa-dest" ninja -C "$WORK/mesa-build" install
 tar -C "$WORK/mesa-dest" -cf - opt | zstd -q -f -o "$OUT/mesa-yupei.tar.zst"
 git -C "$SRC" log -1 --format='mesa %h %cd' > "$OUT/mesa-yupei.version"
+[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$WORK/mesa-build" "$WORK/mesa-dest"
 echo "mesa: $OUT/mesa-yupei.tar.zst ($(cat "$OUT/mesa-yupei.version"))"

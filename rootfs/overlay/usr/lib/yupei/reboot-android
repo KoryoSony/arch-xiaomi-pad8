@@ -1,0 +1,4 @@
+#!/bin/sh
+# Restart into HyperOS: a reboot without the "recovery" argument.
+rm -f /run/systemd/reboot-param
+exec systemctl reboot

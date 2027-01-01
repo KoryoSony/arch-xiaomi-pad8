@@ -9,14 +9,35 @@ screen-keyboard-enabled=true
 # Power key is handled by yupei-powerkey (tap = lock, hold = power dialog).
 [org/gnome/settings-daemon/plugins/power]
 power-button-action='nothing'
-# Suspend doesn't work on this kernel (the screen-off idle state is used).
+ambient-enabled=true
+# Suspend is done by yupei-autosleep (panel off for 60 s, or 10 s with the
+# folio closed), which knows about audio, USB and docking; GNOME must not
+# start its own idle suspend on top of it.
 sleep-inactive-ac-type='nothing'
 sleep-inactive-battery-type='nothing'
 
+# Default wallpaper: the fast JPEG copy (/usr/lib/yupei/fast-wallpapers).
+[org/gnome/desktop/background]
+picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'
+picture-uri-dark='file:///usr/share/backgrounds/gnome/adwaita-d.jpg'
+
+[org/gnome/desktop/screensaver]
+picture-uri='file:///usr/share/backgrounds/gnome/adwaita-l.jpg'
+
 # Flashlight, auto brightness and temperature quick settings.
 [org/gnome/shell]
-enabled-extensions=['xiaomi-pad8@yupei']
+enabled-extensions=['xiaomi-pad8@yupei', 'focus-pen@yupei', 'starboard-keyboard@yupei']
 
 # No USBGuard on this system.
 [org/gnome/desktop/privacy]
 usb-protection=false
+
+# The touchscreen (yupei-touchd's uinput device 2717:8820) belongs to the
+# built-in panel. Without this, mutter guesses the pairing from physical
+# sizes, which the panel driver reports ten times too large.
+[org/gnome/desktop/peripherals/touchscreens/2717:8820]
+output=['QCM', '0x0001', '0x00000001']
+
+# The same for the Focus Pen (yupei-touchd's second device).
+[org/gnome/desktop/peripherals/tablets/2717:8821]
+output=['QCM', '0x0001', '0x00000001']

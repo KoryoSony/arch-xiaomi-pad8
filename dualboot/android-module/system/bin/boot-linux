@@ -1,0 +1,3 @@
+#!/system/bin/sh
+# Restart into Linux (needs root: su -c boot-linux).
+exec /system/bin/reboot recovery

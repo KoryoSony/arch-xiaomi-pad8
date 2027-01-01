@@ -3,7 +3,7 @@
 #
 # The bootloader concatenates the stock vendor_boot ramdisk (first-stage
 # vendor modules in /lib/modules, modules.load order list) with this ramdisk
-# from init_boot.img. We load those modules, find the userdata partition and
+# from init_boot.img. We load those modules, find the selected root partition and
 # switch_root into Arch. On failure, or with "yupei.debug" on the kernel
 # command line, a shell is offered over USB (telnet 172.16.42.1).
 
@@ -27,13 +27,29 @@ log() { echo "init: $*" > /dev/kmsg; echo "$*" >> $LOG; }
 
 cmdline=$(cat /proc/cmdline)
 case " $cmdline " in *" yupei.debug "*) DEBUG=1 ;; *) DEBUG=0 ;; esac
+# Root is mounted read-only, so systemd checks it (systemd-fsck-root) before
+# remounting it read-write (fstab). Only debug boots mount it read-write here,
+# for the flight recorder below.
+ROOT_OPTS=ro,noatime
+[ "$DEBUG" = 1 ] && ROOT_OPTS=rw,noatime
+ROOT_PARTLABEL=userdata
+# Dual-boot ramdisk (recovery.img): Linux's root is the "arch" partition even
+# if the bootloader dropped our command line.
+DUALBOOT=0
+[ -e /yupei-dualboot ] && { DUALBOOT=1; ROOT_PARTLABEL=arch; }
+for arg in $cmdline; do
+    case $arg in
+        yupei.root=arch) ROOT_PARTLABEL=arch ;;
+        yupei.root=userdata) ROOT_PARTLABEL=userdata ;;
+    esac
+done
 
 # Android's first-stage init passes every module its "<module>.<param>=..."
 # arguments from the kernel command line (hwid.project, msm_drm.dsi_display0...)
 # and skips modules.blocklist. insmod does neither, so do it here.
-find_userdata() {
+find_rootfs() {
     for u in /sys/class/block/*/uevent; do
-        if grep -qx 'PARTNAME=userdata' "$u"; then
+        if grep -qx "PARTNAME=$ROOT_PARTLABEL" "$u"; then
             echo "/dev/$(basename "$(dirname "$u")")"
             return 0
         fi
@@ -41,58 +57,89 @@ find_userdata() {
     return 1
 }
 
-mod_args() {
-    for t in $(cat /proc/cmdline); do
-        case $t in "$1".*=*) printf '%s ' "${t#"$1".}" ;; esac
-    done
-}
-
-blocked() {
-    [ -f /lib/modules/modules.blocklist ] && grep -qE "^blocklist +$1(\.ko)?\$" /lib/modules/modules.blocklist
-}
-
 # modules.load is NOT in dependency order. Like Android's first-stage init,
-# load each module's dependencies first: modules.dep lists the full closure
-# (deepest last), and modules.softdep may name "pre:" modules.
-load_one() {   # load_one /lib/modules/foo.ko
-    local path=$1 file name deps rev d args
-    file=$(basename "$path" .ko)
-    name=$(echo "$file" | tr - _)
-    [ -d "/sys/module/$name" ] && return 0
-    if blocked "$file" || blocked "$name"; then log "skip blocklisted $file"; return 0; fi
-    for d in $(sed -n "s/^softdep $name pre: //p; s/^softdep $file pre: //p" /lib/modules/modules.softdep 2>/dev/null); do
-        for f in "$d" "$(echo "$d" | tr _ -)"; do
-            [ -f "/lib/modules/$f.ko" ] && { load_one "/lib/modules/$f.ko"; break; }
-        done
-    done
-    deps=$(grep "^$path:" /lib/modules/modules.dep 2>/dev/null | cut -d: -f2)
-    rev=
-    for d in $deps; do rev="$d $rev"; done
-    for d in $rev; do load_one "$d"; done
-    args=$(mod_args "$name")
-    echo "$(cut -d' ' -f1 /proc/uptime) insmod $file $args" >> $LOG
-    trace "insmod $file $args"
-    insmod "$path" $args 2>>$LOG || log "insmod $file failed"
-    [ -n "$TRACE" ] || mount_root_early
+# load each module's dependencies first (modules.dep lists the full closure,
+# deepest last; modules.softdep may name "pre:" modules), skip
+# modules.blocklist and pass "<module>.<param>=" arguments from the command
+# line. One awk pass computes the whole order, so the shell only runs insmod
+# per module (doing it in shell forked ~10 helpers per module: 444 modules
+# took ~7 s of the boot).
+plan() {   # plan LIST -> lines "path<TAB>name<TAB>args"
+    awk -v list="/lib/modules/$1" -v cmdline="$(cat /proc/cmdline)" '
+    function base(p,   b) { b = p; sub(/.*\//, "", b); sub(/\.ko$/, "", b); return b }
+    function norm(n) { gsub(/-/, "_", n); return n }
+    function visit(p,   b, n, i, d, nd, s, ns, q) {
+        if (p in seen) return
+        seen[p] = 1
+        b = base(p); n = norm(b)
+        if ((b in block) || (n in block)) return
+        if (n in soft) {
+            ns = split(soft[n], s, " ")
+            for (i = 1; i <= ns; i++) {
+                q = "/lib/modules/" s[i] ".ko"
+                if (!(q in exists)) { q = s[i]; gsub(/_/, "-", q); q = "/lib/modules/" q ".ko" }
+                if (q in exists) visit(q)
+            }
+        }
+        if (p in dep) {
+            nd = split(dep[p], d, " ")
+            for (i = nd; i >= 1; i--) visit(d[i])
+        }
+        printf "%s\t%s\t%s\n", p, n, args[n]
+    }
+    BEGIN {
+        while ((getline l < "/lib/modules/modules.dep") > 0) {
+            k = l; sub(/:.*/, "", k); v = l; sub(/^[^:]*:[ ]*/, "", v)
+            dep[k] = v; exists[k] = 1
+        }
+        while ((getline l < "/lib/modules/modules.softdep") > 0) {
+            nf = split(l, f, " ")
+            if (nf >= 4 && f[1] == "softdep" && f[3] == "pre:")
+                for (i = 4; i <= nf; i++) soft[norm(f[2])] = soft[norm(f[2])] " " f[i]
+        }
+        while ((getline l < "/lib/modules/modules.blocklist") > 0)
+            if (split(l, f, " ") >= 2 && f[1] == "blocklist") { b = f[2]; sub(/\.ko$/, "", b); block[b] = 1; block[norm(b)] = 1 }
+        n = split(cmdline, c, " ")
+        for (i = 1; i <= n; i++)
+            if (c[i] ~ /^[A-Za-z0-9_-]+\.[^=]+=/) {
+                m = c[i]; sub(/\..*/, "", m); a = c[i]; sub(/^[^.]*\./, "", a); m = norm(m)
+                args[m] = args[m] (args[m] == "" ? "" : " ") a
+            }
+        while ((getline m < list) > 0) {
+            if (m == "") continue
+            p = "/lib/modules/" m
+            if (!(p in exists)) { if ((getline t < p) >= 0) exists[p] = 1; close(p) }
+            if (p in exists) visit(p)
+        }
+    }'
 }
 
 load_list() {
     [ -f "/lib/modules/$1" ] || { log "no /lib/modules/$1"; return; }
-    while read -r m; do
-        [ -f "/lib/modules/$m" ] && load_one "/lib/modules/$m"
-    done < "/lib/modules/$1"
+    local path name args up tab
+    tab=$(printf '\t')
+    plan "$1" > /run/modplan
+    while IFS="$tab" read -r path name args; do
+        [ -d "/sys/module/$name" ] && continue
+        read -r up _ < /proc/uptime
+        echo "$up insmod ${path##*/} $args" >> $LOG
+        [ -n "$TRACE" ] && trace "insmod ${path##*/} $args"
+        insmod "$path" $args 2>>$LOG || log "insmod ${path##*/} failed"
+        [ "$DEBUG" = 1 ] && [ -z "$TRACE" ] && mount_root_early
+    done < /run/modplan
 }
 
-# As soon as UFS is up, mount userdata and start the recorder, so a hang later
-# in module loading still leaves a trace on disk.
+# Debug boots: as soon as UFS is up, mount the selected root and start the
+# recorder, so a hang later in module loading still leaves a trace on disk.
 mount_root_early() {
-    r=$(find_userdata) || return 0
-    mount -t ext4 -o rw,noatime "$r" /newroot 2>/dev/null || return 0
+    [ "$DEBUG" = 1 ] || return 0
+    r=$(find_rootfs) || return 0
+    mount -t ext4 -o "$ROOT_OPTS" "$r" /newroot 2>/dev/null || return 0
     root=$r
     start_recorder
 }
 
-# Flight recorder: once userdata is mounted, every step and the kernel log go
+# Flight recorder: once the root partition is mounted, every step and the kernel log go
 # to /newroot/var/log/initramfs-trace.log, synced, so a crash leaves evidence.
 TRACE=
 trace() {
@@ -145,7 +192,7 @@ usb_shell() {
     udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
     [ -n "$udc" ] || { log "no USB device controller"; return 1; }
     mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/ncm.usb0
-    echo 0x18D1 > $g/idVendor; echo 0xD001 > $g/idProduct
+    echo 0x1D6B > $g/idVendor; echo 0x0104 > $g/idProduct   # Linux Foundation, composite gadget
     echo "Arch Linux ARM" > $g/strings/0x409/manufacturer
     echo "Xiaomi Pad 8 initramfs" > $g/strings/0x409/product
     echo "yupei" > $g/strings/0x409/serialnumber
@@ -174,7 +221,10 @@ log "Arch Linux on Xiaomi Pad 8, kernel $(uname -r), init started at $(cut -d' '
 load_modules
 # Status LED (tools/yupei-led.c): white breathing from here until the desktop
 # is up. Its driver is normally in the later (recovery) list: load it now.
-[ -f /lib/modules/leds-qcom-lpg.ko ] && load_one /lib/modules/leds-qcom-lpg.ko
+if [ -f /lib/modules/leds-qcom-lpg.ko ]; then
+    echo leds-qcom-lpg.ko > /run/modules.load.led
+    ln -sf /run/modules.load.led /lib/modules/modules.load.led && load_list modules.load.led
+fi
 [ -x /bin/yupei-led ] && setsid /bin/yupei-led < /dev/null > /dev/null 2>&1 &
 probe P2
 if [ "$PROBE" = P2s ]; then
@@ -184,14 +234,14 @@ fi
 if [ -z "$TRACE" ]; then
     root=
     for i in $(seq 1 150); do
-        root=$(find_userdata) && break
+        root=$(find_rootfs) && break
         sleep 0.2
     done
-    [ -n "$root" ] || fail "userdata partition not found"
+    [ -n "$root" ] || fail "$ROOT_PARTLABEL partition not found"
     probe P2a
-    mount -t ext4 -o rw,noatime "$root" /newroot || fail "cannot mount $root (is it formatted with the Arch image?)"
+    mount -t ext4 -o "$ROOT_OPTS" "$root" /newroot || fail "cannot mount $root (is it formatted with the Arch image?)"
     probe P2b
-    start_recorder
+    [ "$DEBUG" = 1 ] && start_recorder
 fi
 probe P3
 load_more_modules
@@ -201,27 +251,42 @@ trace "modules loaded"
 # /etc/yupei/verbose-boot shows the boot messages instead. Keeps running after
 # switch_root until the desktop session takes over the display.
 v=; [ -e /newroot/etc/yupei/verbose-boot ] || [ "$DEBUG" = 1 ] && v=-v
-[ -x /bin/yupei-bootlog ] && setsid /bin/yupei-bootlog $v < /dev/null > /dev/null 2>&1 &
-# Bring-up aid: offer the USB shell briefly before switching root
-# (indefinitely with yupei.debug on the kernel command line).
-# Over telnet: "touch /run/continue" boots on now, "touch /run/stay" holds here.
-usb_shell
-trace "usb shell up: $USB_UP"
-probe P5
+# The root file system's copy wins, so the boot screen can be updated
+# without rebuilding init_boot; it plays /usr/share/yupei/bootanim.yba.
+B=/bin/yupei-bootlog
+[ -x /newroot/usr/lib/yupei/yupei-bootlog ] && B=/newroot/usr/lib/yupei/yupei-bootlog
+[ -x $B ] && setsid $B $v < /dev/null > /dev/null 2>&1 &
 [ -x /newroot/usr/lib/systemd/systemd ] || fail "$root has no Arch root filesystem"
-wait=3; [ "$DEBUG" = 1 ] && wait=100000
-log "waiting ${wait}s for telnet (touch /run/continue or /run/stay)"
-while [ $wait -gt 0 ] && [ ! -e /run/continue ]; do
-    [ -e /run/stay ] || wait=$((wait - 1))
-    sleep 1
-done
+# Boot light switched off in the settings (tools/yupei-led.c): stop it now;
+# yupei-led.service starts it again for the charging light.
+grep -qx 'boot=off' /newroot/var/lib/yupei/led/led.conf 2>/dev/null && pkill -x yupei-led
+probe P5
+# An unauthenticated rescue shell must not be exposed on every normal boot.
+# yupei.debug enables it explicitly; fail() also offers one on boot failure.
+if [ "$DEBUG" = 1 ]; then
+    usb_shell
+    trace "debug USB shell up: $USB_UP"
+    log "waiting for telnet (touch /run/continue to boot)"
+    while [ ! -e /run/continue ]; do sleep 1; done
+fi
 
+# Tell the root system it was started as the dual-boot Linux (devtmpfs moves
+# into the new root): yupei-dualboot.service, "Restart to HyperOS".
+if [ "$DUALBOOT" = 1 ]; then
+    mkdir -p /dev/.yupei-initramfs && touch /dev/.yupei-initramfs/dualboot
+fi
 trace "switching root"
 probe P6
 kill $RECORDER 2>/dev/null
-dmesg > /newroot/var/log/initramfs-dmesg.log
-cp $LOG /newroot/var/log/initramfs.log 2>/dev/null
-sync
+if [ "$DEBUG" = 1 ]; then
+    dmesg > /newroot/var/log/initramfs-dmesg.log
+    cp $LOG /newroot/var/log/initramfs.log 2>/dev/null
+    sync
+else
+    # Read-only root: keep the log in devtmpfs, which moves into the new root
+    # (/dev/.yupei-initramfs/initramfs.log).
+    mkdir -p /dev/.yupei-initramfs && cp $LOG /dev/.yupei-initramfs/ 2>/dev/null
+fi
 
 # Release the debug gadget so the rootfs can set up its own.
 killall telnetd udhcpd 2>/dev/null

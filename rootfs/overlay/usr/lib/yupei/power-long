@@ -2,6 +2,8 @@
 # Power key held (from yupei-powerkey): GNOME's power off / restart dialog.
 # The login screen's shell shows the same dialog for its session manager.
 . /usr/lib/yupei/screen-power
+# Cover closed (not docked): ignore, as for a laptop with the lid shut.
+[ -e /run/yupei/lid-closed ] && exit 0
 panel_power on
 as_session gdbus call --session --dest org.gnome.SessionManager \
     --object-path /org/gnome/SessionManager \

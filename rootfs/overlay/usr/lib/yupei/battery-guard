@@ -22,13 +22,59 @@ BAT=/sys/class/power_supply/battery
 CUR=/run/yupei/battery/current_now
 CUTOFF_MV=${CUTOFF_MV:-3300}
 WARN_MV=${WARN_MV:-3450}
+CHARGING_CUTOFF_MV=${CHARGING_CUTOFF_MV:-3200}
+SOC_FULL_RAW=${SOC_FULL_RAW:-9700}   # raw_soc (0.01 %) shown as 100 %
 mkdir -p "${CUR%/*}"
 [ -e $CUR ] || echo 0 > $CUR
 get() { read -r "$1" < "$2" 2>/dev/null; }      # get VAR FILE
 rm -f /run/yupei/battery/tick; mkfifo /run/yupei/battery/tick
 exec 9<> /run/yupei/battery/tick
 nap() { read -r -t "$1" -u 9 _; }                 # sleep without a fork
-low=0 warned=0 tick=0 last_status=
+# fake_soc keeps whatever was written last: if this daemon stops, put back
+# the value MCA had before it started instead of freezing the percentage.
+# Saved once per boot (/run): a restarted daemon must not take its own last
+# value for the original.
+ORIG=/run/yupei/battery/fake_soc.orig
+[ -e $ORIG ] || { cat $SFG/fake_soc > $ORIG.tmp 2>/dev/null && mv $ORIG.tmp $ORIG; }
+fake_orig=
+get fake_orig $ORIG
+# Optional charge limit (battery care for a tablet that lives on the
+# charger): echo 80 | sudo tee /etc/yupei/charge-limit. Charging stops at the
+# limit (the charger then runs the tablet) and starts again 5 % below it.
+LIMIT_FILE=/etc/yupei/charge-limit
+CHG_EN=/sys/class/xm_power/charger/charge_interface/charge_enable
+# The driver wants "who which-charger value"; a bare number is EINVAL.
+charge() { echo "yupei buck $1" > $CHG_EN; }
+paused=0
+# USB input: before a computer or charger has introduced itself the driver
+# allows 100 mA, and with a USB-C power delivery source it never takes that
+# back, so the tablet ran from the cable but the battery stayed where it was.
+# Allow 1.5 A when the source offers at least that; back when it does not.
+# (The charger itself still lowers the current if the voltage sags.)
+IIN=/sys/class/xm_power/charger/charge_interface/iin_limit
+raised=0
+usb_input() {
+    local on= max= p t v=
+    get on /sys/class/power_supply/usb/online
+    for p in /sys/class/power_supply/ucsi-source-psy-*; do
+        get t $p/usb_type
+        case $t in *'[PD'*) get max $p/current_max ;; esac
+    done
+    get v $IIN
+    if [ "$on" = 1 ] && [ "${max:-0}" -ge 1500000 ]; then
+        case $v in *"icl_limit 100") echo "icl_limit buck 1500" > $IIN && raised=1 && echo "battery-guard: USB input 1.5 A" ;; esac
+    elif [ $raised = 1 ]; then
+        raised=0
+        case $v in *"icl_limit 1500") echo "icl_limit buck 100" > $IIN ;; esac
+    fi
+}
+restore() {
+    [ -n "$fake_orig" ] && echo "$fake_orig" > $SFG/fake_soc 2>/dev/null
+    [ $paused = 1 ] && charge 1 2>/dev/null
+}
+trap 'restore; exit 0' TERM INT
+trap restore EXIT
+low=0 warned=0 tick=0 bad_voltage=0 last_status=
 while :; do
     st= c=0
     get st $BAT/status
@@ -43,20 +89,52 @@ while :; do
     tick=$((tick + 1))
     [ $tick -lt 3 ] && { nap 2; continue; }
     tick=0
+    usb_input 2>/dev/null
 
     raw= fake= mv= rsoc=
     get raw $SFG/raw_soc
     if [ -n "$raw" ] && [ "$raw" -ge 0 ]; then
-        soc=$(( (raw + 50) / 100 ))
+        # Displayed like HyperOS: the gauge's strategy-fg node has
+        # report-full-rsoc = 9700 / soc-proportion = 97, i.e. 100 % is shown
+        # at a raw 97 % (charging ends there). Raw values read ~3 % lower
+        # than HyperOS at every level.
+        soc=$(( (raw + SOC_FULL_RAW / 200) * 100 / SOC_FULL_RAW ))
         [ $soc -gt 100 ] && soc=100
         [ "$st" = Full ] && soc=100
         get fake $SFG/fake_soc
         [ "$fake" = $soc ] || echo $soc > $SFG/fake_soc
+        limit=
+        [ -e $LIMIT_FILE ] && get limit $LIMIT_FILE
+        if [[ $limit =~ ^[0-9]+$ ]] && [ "$limit" -ge 50 ] && [ "$limit" -lt 100 ] && [ -w $CHG_EN ]; then
+            if [ $paused = 0 ] && [ $soc -ge "$limit" ] && [ "$st" = Charging ]; then
+                charge 0 && paused=1 && echo "battery-guard: ${soc}%: charge limit $limit% reached, charging paused"
+            elif [ $paused = 1 ] && { [ $soc -le $((limit - 5)) ] || { get usb_on /sys/class/power_supply/usb/online; [ "$usb_on" != 1 ]; }; }; then
+                # 5 % below the limit, or unplugged (a paused charger must
+                # not carry over to the next plug-in)
+                charge 1 && paused=0 && echo "battery-guard: ${soc}%: charging resumed"
+            fi
+        elif [ $paused = 1 ]; then
+            charge 1 && paused=0   # limit removed
+        fi
     fi
 
-    get mv $FG/vbatt || { nap 2; continue; }
+    if ! get mv $FG/vbatt || ! [[ $mv =~ ^[0-9]+$ ]]; then
+        bad_voltage=$((bad_voltage + 1))
+        if [ "$bad_voltage" -ge 5 ]; then
+            echo "battery-guard: cannot read fuel-gauge voltage; restarting" >&2
+            exit 1
+        fi
+        nap 2
+        continue
+    fi
+    bad_voltage=0
     get rsoc $FG/rsoc
-    if [ "$mv" -lt "$CUTOFF_MV" ] || { [ "$rsoc" = 0 ] && [ "$mv" -lt 3400 ]; }; then
+    # On a charger the voltage only rises; powering off there made the
+    # charger boot it again at once (power-off/boot loop at 0 %). While
+    # charging, act only below the hard floor CHARGING_CUTOFF_MV.
+    if [ "$st" = Charging ] || [ "$st" = Full ]; then
+        if [ "$mv" -lt "$CHARGING_CUTOFF_MV" ]; then low=$((low + 1)); else low=0; fi
+    elif [ "$mv" -lt "$CUTOFF_MV" ] || { [ "$rsoc" = 0 ] && [ "$mv" -lt 3400 ]; }; then
         low=$((low + 1))
     else
         low=0
@@ -70,8 +148,11 @@ while :; do
     fi
     if [ $low -ge 10 ]; then
         echo "battery-guard: ${mv} mV, ${rsoc}%: powering off to protect the battery"
-        systemctl poweroff
-        exit 0
+        if systemctl poweroff; then
+            exit 0
+        fi
+        echo "battery-guard: poweroff request failed; retrying" >&2
+        low=9
     fi
     nap 2
 done

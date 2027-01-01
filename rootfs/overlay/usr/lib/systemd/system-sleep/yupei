@@ -1,0 +1,192 @@
+#!/bin/sh
+# systemd-sleep hook for the Xiaomi Pad 8 (s2idle). $1 = pre|post, $2 = suspend.
+#
+# pre:  leave a marker on disk (suspend-guard disables suspend if we never
+#       come back), arm the wake sources, detach Bluetooth (its UART attach
+#       does not survive a suspend), set an RTC alarm so a sleeping tablet
+#       still checks its battery (every 2 h, 30 min when it is low).
+# post: undo, remember why we woke, re-baseline touch (the controller was
+#       re-initialised), re-attach Bluetooth.
+S=/run/yupei/sleep
+MARK=/var/lib/yupei/suspend-pending
+RTC=/sys/class/rtc/rtc0/wakealarm
+# The file: shorter, for tests. Every check costs about 20 s awake with Wi-Fi and
+# Bluetooth starting again; asleep the tablet needs 1 % in several hours, so
+# every 30 min only when the battery is low.
+CHECK_S=$(cat /run/yupei/rtc-check-s 2>/dev/null)
+if [ -z "$CHECK_S" ]; then
+    CHECK_S=1800
+    [ "$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo 0)" -gt 30 ] && CHECK_S=7200
+fi
+KBD_SLEEP=/sys/class/nanodev/nanodev0/_sleep803x
+KBD_SCREEN=/sys/module/yupei_kbd_screen/parameters/awake
+USB_MODE=$(ls /sys/devices/platform/soc/*.ssusb/mode 2>/dev/null | head -n1)
+KBD_QUIET=/sys/module/yupei_kbd_wake/parameters/quiet
+
+wake_enable() {   # enable wakeup on the first ancestor of $1 that has the switch
+    local p
+    p=$(readlink -f "$1")
+    while [ -n "$p" ] && [ "$p" != / ] && [ "$p" != /sys ]; do
+        if [ -w "$p/power/wakeup" ]; then
+            echo enabled > "$p/power/wakeup" 2>/dev/null
+            return 0
+        fi
+        p=${p%/*}
+    done
+    return 1
+}
+
+# Closed and only the keyboard woke us: is the cover really opening? Its packets come from every knock and step in a bag, and
+# its wake-up line from being moved. The angle between screen and keyboard tells (yupei-lid angle: closed, open, unclear, none),
+# however the tablet is held; until 2026-12-30 only a tablet lying on its screen counted as closed. Unclear means standing on its
+# short side, where nothing can be measured: a cover that was closed stays closed. Without an answer we wake up as usual.
+REASON=/sys/kernel/wakeup_reasons/last_resume_reason
+STATE_FILE=/sys/power/state
+hinge() { timeout 3 /usr/local/bin/yupei-lid angle 2>/dev/null | cut -d' ' -f1; }
+still_closed() {
+    [ -e /run/yupei/lid-closed ] || return 1
+    reason=$(cat $REASON 2>/dev/null | tr '\n' ' ')
+    case $reason in *8030_io_*) ;; *) return 1 ;; esac
+    case $(echo "$reason" | sed 's/[0-9]* 8030_io_[a-z]*//g' | tr -d ' ') in '') ;; *) return 1 ;; esac      # something else as well
+    [ -e $S/rtc-armed ] && [ -z "$(cat $RTC 2>/dev/null)" ] && return 1
+    # Only its wake-up line: it has to be awake to say how it lies.
+    case $reason in *8030_io_irq*) ;; *) [ -w $KBD_SCREEN ] && echo 1 > $KBD_SCREEN ;; esac
+    case $(hinge) in closed|unclear) return 0 ;; esac
+    return 1
+}
+# Back to sleep before Wi-Fi, Bluetooth and the desktop notice. Six short ones in a row: the packets are left out (quiet)
+# for the next, the magnet, a key or the power key then ends it. After 40 something is wrong: wake up as usual.
+sleep_on() {
+    local quick=0 t
+    while still_closed; do
+        t=$(($(cut -d. -f1 /proc/uptime) - $(cat $S/slept-at 2>/dev/null || echo 0)))
+        if [ $t -lt 15 ]; then quick=$((quick + 1)); else quick=0; fi
+        [ $quick -ge 6 ] && [ -w $KBD_QUIET ] && echo 1 > $KBD_QUIET
+        [ $quick -ge 40 ] && return
+        case $reason in *8030_io_irq*) ;; *) [ -w $KBD_SCREEN ] && { echo 0 > $KBD_SCREEN; pause; } ;; esac
+        [ -w $KBD_SLEEP ] && echo 0 > $KBD_SLEEP
+        cut -d. -f1 /proc/uptime > $S/slept-at
+        echo "$(date '+%F %T') $t s, still closed: sleeps on" >> /run/yupei/sleep-on.log
+        echo mem > $STATE_FILE || return
+    done
+}
+pause() { sleep 1.5; }
+
+case $1 in
+pre)
+    mkdir -p $S /var/lib/yupei
+    date +%s > $MARK
+    sync
+    # Power key, folio cover, charger (USB-C / pmic_glink).
+    for e in /sys/class/input/event*; do
+        case $(cat "$e/device/name" 2>/dev/null) in
+            pmic_pwrkey|xiaomi-hall) wake_enable "$e/device" ;;
+        esac
+    done
+    for psy in /sys/class/power_supply/usb /sys/class/power_supply/battery; do
+        [ -e "$psy" ] && wake_enable "$psy"
+    done
+    # Battery check alarm. With a cable too: "online" does not say that it charges
+    # (input suspended, weak port), and a tablet without an alarm slept 10 h
+    # on such a cable on 2026-12-26 until somebody pressed the power key.
+    rm -f $S/rtc-armed
+    if [ -w $RTC ]; then
+        echo 0 > $RTC
+        echo +$CHECK_S > $RTC && touch $S/rtc-armed
+        wake_enable /sys/class/rtc/rtc0/device
+    fi
+    # Bluetooth: detach; re-attached after resume if it was running.
+    rm -f $S/bt
+    if systemctl -q is-active yupei-bluetooth.service; then
+        touch $S/bt
+        systemctl stop yupei-bluetooth.service
+    fi
+    # The Bluetooth UART must not keep a runtime-PM "on" vote (-EBUSY).
+    for c in /sys/class/tty/ttyHS*/device/power/control; do
+        [ -w "$c" ] && echo auto > "$c"
+    done
+    # USB: usb-role keeps dwc3 in peripheral mode for the SSH gadget, and
+    # dwc3_msm then refuses every suspend ("dwc3_core_prepare: peripheral
+    # mode still active", -EBUSY), so closing the cover never slept. With no
+    # computer attached, or with the cover closed, switch the controller off;
+    # post puts it back.
+    rm -f $S/usb
+    if [ -n "$USB_MODE" ] && [ "$(cat "$USB_MODE")" = peripheral ] &&
+       { [ -e /run/yupei/lid-closed ] || [ "$(cat /sys/class/udc/*/state 2>/dev/null | head -n1)" != configured ]; }; then
+        echo none > "$USB_MODE" && touch $S/usb
+    fi
+    # Keyboard folio (nanosic 803): a safety net only. Its driver puts it to sleep
+    # when the display driver reports the panel off, which a compositor
+    # that switches off in one step suppresses: the keyboard then woke the tablet after
+    # 0.5 s, 127 of 132 suspends on 2026-12-26. 0 = sleep pin
+    # low; a key still wakes it.
+    # Sent once, that message is not enough: the keyboard goes on sending its
+    # tilt sensor's packets and the first one ends the sleep within 5 s (every
+    # time on 2026-12-29). As a full "screen on, screen off" it held each time.
+    if [ -w $KBD_SCREEN ]; then
+        echo 1 > $KBD_SCREEN
+        sleep 0.5
+        echo 0 > $KBD_SCREEN
+        sleep 1.5
+    fi
+    # yupei-lid knows the cover from those same packets, so they must be able
+    # to wake the tablet (module yupei_kbd_wake: quiet 0). Only when they ended
+    # three sleeps in a row at once are they left out for the next one; then a
+    # key or the power key wakes it.
+    if [ -w $KBD_QUIET ]; then
+        if [ "$(cat $S/kbd-noise 2>/dev/null || echo 0)" -ge 3 ]; then echo 1 > $KBD_QUIET; else echo 0 > $KBD_QUIET; fi
+    fi
+    rm -f /run/yupei/kbd-retry
+    [ -w $KBD_SLEEP ] && echo 0 > $KBD_SLEEP
+    cut -d. -f1 /proc/uptime > $S/slept-at
+    ;;
+post)
+    sleep_on
+    rm -f $MARK /var/lib/yupei/suspend-strike
+    reason=$(cat /sys/kernel/wakeup_reasons/last_resume_reason 2>/dev/null | tr '\n' ' ')
+    n=0
+    case $reason in
+        *8030_io_wakeup*) ;;
+        *8030_io_irq*)
+            [ $(($(cut -d. -f1 /proc/uptime) - $(cat $S/slept-at 2>/dev/null || echo 0))) -lt 15 ] &&
+                n=$(($(cat $S/kbd-noise 2>/dev/null || echo 0) + 1)) ;;
+    esac
+    echo $n > $S/kbd-noise
+    # The alarm fired when it is no longer pending.
+    rtc_wake=0
+    if [ -e $S/rtc-armed ]; then
+        [ -z "$(cat $RTC 2>/dev/null)" ] && rtc_wake=1
+        echo 0 > $RTC 2>/dev/null
+        rm -f $S/rtc-armed
+    fi
+    echo "$(date '+%F %T') rtc=$rtc_wake ${reason:-unknown}" >> /run/yupei/wake.log
+    if [ $rtc_wake = 1 ]; then
+        # Battery check only: keep the panel dark and let autosleep and
+        # battery-guard (it powers off when empty) decide.
+        touch /run/yupei/rtc-wake
+        systemd-run --quiet --no-block --collect --on-active=1 /usr/lib/yupei/rtc-rewake
+    fi
+    # USB back to what the Type-C port says now (a keyboard may have been
+    # plugged in while asleep: host), and the gadget re-bound for SSH.
+    if [ -e $S/usb ]; then
+        rm -f $S/usb
+        case $(cat /sys/class/typec/port0/data_role 2>/dev/null) in
+            *"[host]"*) echo host > "$USB_MODE" ;;
+            *)  echo peripheral > "$USB_MODE"
+                g=/sys/kernel/config/usb_gadget/g1/UDC
+                for i in $(seq 1 25); do
+                    udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+                    [ -n "$udc" ] && break
+                    sleep 0.2
+                done
+                [ -e $g ] && [ -n "$udc" ] && [ -z "$(cat $g)" ] && echo "$udc" > $g ;;
+        esac
+    fi
+    pkill -USR1 -x yupei-touchd   # new baseline after the controller restarted
+    if [ -e $S/bt ]; then
+        rm -f $S/bt
+        systemctl --no-block start yupei-bluetooth.service
+    fi
+    ;;
+esac
+exit 0

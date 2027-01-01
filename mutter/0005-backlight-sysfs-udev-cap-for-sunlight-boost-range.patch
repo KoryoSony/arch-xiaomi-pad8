@@ -1,0 +1,30 @@
+--- a/src/backends/meta-backlight-sysfs.c	2026-12-03 18:38:26.254326396 +0000
++++ b/src/backends/meta-backlight-sysfs.c	2026-12-03 18:38:26.254326396 +0000
+@@ -21,6 +21,7 @@
+ 
+ #include <glib.h>
+ #include <math.h>
++#include <stdlib.h>
+ 
+ #include "backends/meta-backend-private.h"
+ #include "backends/meta-launcher.h"
+@@ -383,6 +384,19 @@
+       max = CURVE_STEPS;
+     }
+ 
++  /* Panels whose top raw range is a sunlight boost (Xiaomi Pad 8: normal
++   * maximum 2047 of 4095, HBM above) set the user slider maximum with a udev
++   * property; the boost range is then never used for normal brightness. */
++  if (curve)
++    {
++      const char *cap = g_udev_device_get_property (backlight_device,
++                                                    "MUTTER_BACKLIGHT_RAW_MAX");
++      int raw_cap = cap ? atoi (cap) : 0;
++
++      if (raw_cap > raw_min && raw_cap < raw_max)
++        raw_max = raw_cap;
++    }
++
+   device_name = g_strdup (g_udev_device_get_name (backlight_device));
+ 
+   device_path =

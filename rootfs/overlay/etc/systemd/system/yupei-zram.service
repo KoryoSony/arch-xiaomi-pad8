@@ -1,0 +1,17 @@
+[Unit]
+Description=Compressed swap in RAM (zram, lz4)
+# No swap otherwise: a big browser session would stall the desktop and then
+# meet the OOM killer. lz4 compresses ~3:1 and is fast on these cores.
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=swap.target
+ConditionPathExists=!/run/yupei/no-zram
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/yupei/zram start
+ExecStop=/usr/lib/yupei/zram stop
+
+[Install]
+WantedBy=swap.target

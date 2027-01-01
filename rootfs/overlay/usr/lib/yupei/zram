@@ -1,0 +1,19 @@
+#!/bin/sh
+# zram swap: half the RAM (uncompressed size), lz4, swapped to before disk.
+set -u
+Z=/sys/block/zram0
+case "${1:-start}" in
+start)
+    [ -e $Z ] || modprobe zram num_devices=1 || exit 1
+    grep -q '^/dev/zram0 ' /proc/swaps && exit 0
+    echo 1 > $Z/reset 2>/dev/null
+    echo lz4 > $Z/comp_algorithm 2>/dev/null || echo lzo-rle > $Z/comp_algorithm
+    kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+    echo $((kb / 2))K > $Z/disksize
+    mkswap -q /dev/zram0 && swapon -p 100 /dev/zram0
+    ;;
+stop)
+    swapoff /dev/zram0 2>/dev/null
+    echo 1 > $Z/reset 2>/dev/null
+    ;;
+esac

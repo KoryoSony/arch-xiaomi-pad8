@@ -1,0 +1,24 @@
+#!/bin/sh
+# GNOME's wallpapers ship as 4096x4096 JPEG-XL: ~225 ms of CPU to decode each
+# here, and the Appearance page decodes all ~40 every time it opens (~9 s).
+# Make 3200x3200 JPEG copies (panel size, any rotation; ~60 ms each) and point
+# the wallpaper lists and the default background at them. Run at image build
+# and by a pacman hook whenever gnome-backgrounds changes.
+set -u
+D=/usr/share/backgrounds/gnome
+command -v ffmpeg >/dev/null || exit 0
+for f in "$D"/*.jxl; do
+    [ -e "$f" ] || continue
+    j=${f%.jxl}.jpg
+    [ "$j" -nt "$f" ] && continue
+    ffmpeg -v error -y -i "$f" -vf "scale='min(3200,iw)':'min(3200,ih)':force_original_aspect_ratio=decrease:flags=lanczos" \
+        -q:v 2 "$j.tmp.jpg" && mv "$j.tmp.jpg" "$j" || rm -f "$j.tmp.jpg"
+done
+# Wallpaper lists (Settings > Appearance): use the JPEG where one exists.
+for x in /usr/share/gnome-background-properties/*.xml; do
+    [ -e "$x" ] || continue
+    for f in $(grep -o "$D/[^<]*\.jxl" "$x" | sort -u); do
+        [ -e "${f%.jxl}.jpg" ] && sed -i "s|$f<|${f%.jxl}.jpg<|g" "$x"
+    done
+done
+exit 0

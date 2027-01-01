@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Set the internal panel refresh rate using Mutter's own mode IDs."""
+
+import argparse
+import pathlib
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio
+
+
+def display_state():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    for attempt in range(5):
+        try:
+            result = bus.call_sync(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "GetCurrentState",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+            return result.unpack()
+        except Exception:
+            if attempt == 4:
+                raise
+            time.sleep(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Set the Xiaomi Pad 8 panel refresh rate")
+    parser.add_argument("hz", type=int, choices=(30, 48, 50, 60, 90, 120, 144))
+    parser.add_argument("--first-run", action="store_true",
+                        help="apply only before GNOME has a saved display configuration")
+    args = parser.parse_args()
+
+    config = pathlib.Path.home() / ".config"
+    marker = config / "yupei" / "refresh-initialized"
+    if args.first_run and (marker.exists() or (config / "monitors.xml").exists()):
+        return 0
+
+    _, monitors, logical, _ = display_state()
+    if len(monitors) != 1 or monitors[0][0][0] != "DSI-1":
+        raise RuntimeError("expected only the internal DSI-1 display; leaving display settings alone")
+    connector = monitors[0][0][0]
+    modes = monitors[0][1]
+    matches = [mode for mode in modes if mode[1:3] == (3200, 2136)
+               and abs(mode[3] - args.hz) < 1.5]
+    if not matches:
+        raise RuntimeError(f"no 3200x2136 mode near {args.hz} Hz is available")
+    mode = min(matches, key=lambda item: abs(item[3] - args.hz))
+
+    # Keep GNOME's current scale and rotation when changing just the rate.
+    active = next((item for item in logical
+                   if any(m[0] == connector for m in item[5])), None)
+    scale = active[2] if active else 2.0
+    transform = active[3] if active else 0
+    transform_name = ("normal", "90", "180", "270", "flipped",
+                      "flipped-90", "flipped-180", "flipped-270")[transform]
+
+    subprocess.run([
+        "gdctl", "set", "--persistent", "--logical-monitor", "--primary",
+        "--scale", str(scale), "--transform", transform_name,
+        "--monitor", connector, "--mode", mode[0],
+    ], check=True)
+    if args.first_run:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    print(f"{connector}: {mode[1]}x{mode[2]} at {mode[3]:.2f} Hz")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"yupei-refresh: {exc}", file=sys.stderr)
+        sys.exit(1)

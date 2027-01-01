@@ -1,0 +1,13 @@
+{
+  "uuid": "focus-pen@yupei",
+  "name": "Focus Pen",
+  "description": "Popup when the Xiaomi Focus Pen Pro snaps onto the tablet.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 1,
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
+}

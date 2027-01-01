@@ -1,0 +1,30 @@
+#!/bin/bash
+# The speaker/headphone streams of every PipeWire session (desktop, login screen).
+#   playing   exit 0 when something plays now
+#   close     close the streams that are open but silent
+# An open stream keeps the audio DSP awake even in silence, and with it the
+# whole chip: +0.2 W with the panel off, and a suspend that never reaches deep
+# sleep (0 of 44 s; closed 39 of 44 s, 2026-12-24). They stay open on purpose
+# while the panel is on (60-yupei-no-pop.conf); the next sound opens them.
+# /proc/asound shows nothing here: PAL does not use ALSA PCMs.
+each_session() {
+    local d uid
+    for d in /run/user/*; do
+        [ -S "$d/pulse/native" ] || continue
+        uid=${d##*/}
+        timeout 3 setpriv --reuid="$uid" --regid="$(id -g "$uid")" --init-groups \
+            env HOME=/nonexistent XDG_RUNTIME_DIR="$d" pactl "$@" 2>/dev/null |
+            sed "s/^/$uid /"
+    done
+}
+
+case $1 in
+playing) each_session list short sinks | grep -q 'RUNNING$' ;;
+close)
+    each_session list short sinks | awk '/pal_sink_/ && /IDLE$/ {print $1, $3}' |
+    while read -r uid sink; do
+        timeout 3 setpriv --reuid="$uid" --regid="$(id -g "$uid")" --init-groups \
+            env HOME=/nonexistent XDG_RUNTIME_DIR="/run/user/$uid" \
+            pactl suspend-sink "$sink" 1 2>/dev/null </dev/null
+    done ;;
+esac

@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""While the pen hovers, the cursor is a small dot (theme yupei-dot); when it
+leaves, the previous theme comes back. Runs in the user's session."""
+from gi.repository import Gio, GLib
+
+DOT = 'yupei-dot'
+settings = Gio.Settings(schema_id='org.gnome.desktop.interface')
+pending = 0
+
+
+def restore():
+    global pending
+    pending = 0
+    if settings.get_string('cursor-theme') == DOT:
+        settings.reset('cursor-theme')
+    Gio.Settings.sync()
+    return False
+
+
+def hover(*args):
+    global pending
+    if pending:
+        GLib.source_remove(pending)
+        pending = 0
+    if args[5].unpack()[0]:
+        settings.set_string('cursor-theme', DOT)
+    else:   # a short lift between strokes must not flash the arrow
+        pending = GLib.timeout_add(600, restore)
+
+
+restore()
+Gio.bus_get_sync(Gio.BusType.SYSTEM).signal_subscribe(
+    'org.yupei.FocusPen', 'org.yupei.FocusPen', 'Hover', '/org/yupei/FocusPen',
+    None, Gio.DBusSignalFlags.NONE, hover)
+GLib.MainLoop().run()

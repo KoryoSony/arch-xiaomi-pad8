@@ -1,0 +1,13 @@
+[Unit]
+Description=Suspend when the panel has been off for a while (phone-style)
+After=yupei-suspend-guard.service systemd-logind.service
+Wants=yupei-suspend-guard.service
+
+[Service]
+Slice=background.slice
+ExecStart=/usr/lib/yupei/autosleep
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

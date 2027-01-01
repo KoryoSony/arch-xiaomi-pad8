@@ -1,0 +1,41 @@
+From a58758d546f1da7a3834fb069e6bed4434e06855 Mon Sep 17 00:00:00 2001
+From: yupei <yupei@localhost>
+Date: Tue, 1 Dec 2026 22:33:02 +0200
+Subject: [PATCH] native: fix built-in panel sizes reported in 0.1 mm
+
+msm_drm reports the Xiaomi Pad 8 panel as 2387x1632 mm. Divide
+implausible built-in panel sizes by ten so clients get the real DPI.
+---
+ src/backends/native/meta-kms-connector.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/backends/native/meta-kms-connector.c b/src/backends/native/meta-kms-connector.c
+index 6669b94..1ec41f3 100644
+--- a/src/backends/native/meta-kms-connector.c
++++ b/src/backends/native/meta-kms-connector.c
+@@ -781,6 +781,22 @@ state_set_physical_dimensions (MetaKmsConnectorState *state,
+ {
+   state->width_mm = drm_connector->mmWidth;
+   state->height_mm = drm_connector->mmHeight;
++
++  /*
++   * Built-in panels whose driver reports the size in 0.1 mm (Qualcomm's
++   * msm_drm takes qcom,mdss-pan-physical-*-dimension as-is; the Xiaomi
++   * Pad 8 claims 2387x1632 mm). A built-in panel is never over a meter
++   * wide: scale such sizes down, or clients get a DPI ten times too low
++   * (Firefox then cancels nearly every tap as a scroll start).
++   */
++  if ((drm_connector->connector_type == DRM_MODE_CONNECTOR_DSI ||
++       drm_connector->connector_type == DRM_MODE_CONNECTOR_eDP ||
++       drm_connector->connector_type == DRM_MODE_CONNECTOR_LVDS) &&
++      state->width_mm > 1000)
++    {
++      state->width_mm /= 10;
++      state->height_mm /= 10;
++    }
+ }
+ 
+ static void
+-- 
+2.56.0
+

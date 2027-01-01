@@ -1,0 +1,6 @@
+[Unit]
+Description=Save the wall clock's offset to the RTC
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yupei/clock save

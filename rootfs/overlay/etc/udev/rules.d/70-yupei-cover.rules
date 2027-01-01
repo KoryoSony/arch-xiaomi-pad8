@@ -1,0 +1,3 @@
+# Folio cover closed while an external display is plugged in or out: switch
+# between "docked" (desktop on the external screen) and lid-closed low power.
+SUBSYSTEM=="drm", ACTION=="change", RUN+="/usr/lib/yupei/cover recheck"

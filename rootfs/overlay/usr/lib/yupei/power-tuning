@@ -7,16 +7,47 @@
 # The script itself comes from the stock vendor image (rootfs/build-rootfs.sh
 # copies it to /usr/lib/yupei/vendor/); Android property calls are stubbed.
 S=/usr/lib/yupei/vendor/init.kernel.post_boot-tuna_default_2_3_2_1.sh
+LOG=/run/yupei-power-tuning.log
 setprop() { :; }
 getprop() { echo; }
 if [ -r "$S" ] && [ -d /proc/sys/walt ]; then
-    . "$S" >/dev/null 2>&1
+    # In a subshell: an "exit" in the vendor script must not end this one
+    # before the checks and the input boost below.
+    # " 1804800> f" is an fd redirect in bash: put a space before ">".
+    ( . <(sed -E 's/ ([0-9]{2,})>/ \1 >/' "$S") ) >"$LOG" 2>&1 || echo "vendor power script returned an error; see $LOG" >&2
 else
     # Fallback without walt: the generic kernel governor.
     for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > "$p/scaling_governor"; done
     echo N > /sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled 2>/dev/null
 fi
+# The adaptive GPU floor and conservative input boost are applied after this
+# stock vendor setup by qcom-power-tune and yupei-gpu-power.
+G=/sys/class/kgsl/kgsl-3d0
 for p in /sys/devices/system/cpu/cpufreq/policy*; do
-    echo "$(basename "$p"): $(cat "$p/scaling_governor") $(cat "$p/scaling_min_freq")-$(cat "$p/scaling_max_freq")"
+    gov=$(cat "$p/scaling_governor") || exit 1
+    echo "$(basename "$p"): $gov $(cat "$p/scaling_min_freq")-$(cat "$p/scaling_max_freq")"
+    if [ "$gov" = performance ]; then
+        echo "power tuning failed: $(basename "$p") is still in performance mode; see $LOG" >&2
+        exit 1
+    fi
 done
+[ -r "$G/min_pwrlevel" ] && echo "gpu: min level $(cat "$G/min_pwrlevel")"
+# Touch boost. The vendor script only lifts cpu0 to 1.08 GHz for 40 ms (on
+# Android the perf HAL adds the rest), so a tap in GNOME waited for walt to
+# ramp the little core gnome-shell runs on. Lift every cluster for 150 ms
+# after each touch event and let the scheduler place the UI on big cores.
+IB=/proc/sys/walt/input_boost
+if [ -d $IB ]; then
+    echo 1401600 0 1632000 0 0 1632000 0 1670400 > $IB/input_boost_freq
+    echo 150 > $IB/input_boost_ms
+    echo 1 > $IB/sched_boost_on_input
+fi
+
+LPM=/sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled
+if [ -r "$LPM" ]; then
+    case $(cat "$LPM") in
+        Y|1) echo "power tuning failed: deep CPU idle is disabled; see $LOG" >&2; exit 1 ;;
+    esac
+fi
+
 exit 0

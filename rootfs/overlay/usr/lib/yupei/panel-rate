@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Battery-aware refresh rate for the Xiaomi Pad 8's built-in panel.
+
+Battery and charger both use the fastest mode (144 Hz); mutter itself drops
+to 60 Hz while the screen is static. Only acts when the built-in panel
+(DSI-*) is the only display: docked setups are left as configured.
+While the Focus Pen is in use (connected and off its magnet) it runs at 120 Hz:
+the touch controller scans in step with the panel, and the pen's signal is
+timed for 120 Hz. HyperOS does the same.
+Changes are applied as temporary configs, so ~/.config/monitors.xml keeps
+your own choice.
+
+Settings (~/.config/yupei-panel-rate, KEY=VALUE, optional):
+  BATTERY_HZ=max     rate to use on battery
+  AC_HZ=max          rate on a charger ("max" = fastest mode)
+  PEN_HZ=120         rate while the pen is in use
+Disable: systemctl --user mask --now yupei-panel-rate
+"""
+import os
+import sys
+
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib  # noqa: E402
+
+CONF = os.path.expanduser('~/.config/yupei-panel-rate')
+cfg = {'BATTERY_HZ': 'max', 'AC_HZ': 'max', 'PEN_HZ': '120'}
+try:
+    with open(CONF) as f:
+        for line in f:
+            k, _, v = line.strip().partition('=')
+            if k in cfg and v:
+                cfg[k] = v
+except OSError:
+    pass
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+pending = None
+
+
+def on_battery():
+    try:
+        v = sysbus.call_sync('org.freedesktop.UPower', '/org/freedesktop/UPower',
+                             'org.freedesktop.DBus.Properties', 'Get',
+                             GLib.Variant('(ss)', ('org.freedesktop.UPower', 'OnBattery')),
+                             GLib.VariantType('(v)'), 0, -1, None)
+        return bool(v.unpack()[0])
+    except GLib.Error:
+        return False
+
+
+def pen_in_use():
+    try:
+        pen = sysbus.call_sync('org.yupei.FocusPen', '/org/yupei/FocusPen',
+                               'org.freedesktop.DBus.Properties', 'GetAll',
+                               GLib.Variant('(s)', ('org.yupei.FocusPen',)),
+                               GLib.VariantType('(a{sv})'), 0, 1000, None).unpack()[0]
+        return pen['Connected'] and not pen['Attached']
+    except (GLib.Error, KeyError):
+        return False
+
+
+def apply():
+    global pending
+    pending = None
+    try:
+        serial, monitors, logical, _ = bus.call_sync(
+            'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+            'org.gnome.Mutter.DisplayConfig', 'GetCurrentState', None,
+            None, 0, -1, None).unpack()
+    except GLib.Error as e:
+        print(f'yupei-panel-rate: {e.message}', file=sys.stderr, flush=True)
+        return False
+    if len(logical) != 1 or len(logical[0][5]) != 1:
+        return False                      # docked / mirrored: hands off
+    x, y, scale, transform, primary, mons, _props = logical[0]
+    conn = mons[0][0]
+    if not conn.startswith('DSI'):
+        return False
+    modes = next((m[1] for m in monitors if m[0][0] == conn), [])
+    cur = next((m for m in modes if m[6].get('is-current')), None)
+    if cur is None:
+        return False
+    same_res = [m for m in modes if (m[1], m[2]) == (cur[1], cur[2])]
+    want = (cfg['PEN_HZ'] if pen_in_use() else
+            cfg['BATTERY_HZ'] if on_battery() else cfg['AC_HZ'])
+    if want == 'max':
+        target = max(same_res, key=lambda m: m[3])
+    else:
+        hz = float(want)
+        target = min(same_res, key=lambda m: abs(m[3] - hz))
+    if target[0] == cur[0]:
+        return False
+    try:
+        bus.call_sync(
+            'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+            'org.gnome.Mutter.DisplayConfig', 'ApplyMonitorsConfig',
+            GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (
+                serial, 1,  # 1 = temporary
+                [(x, y, scale, transform, primary, [(conn, target[0], {})])],
+                {})),
+            None, 0, -1, None)
+        print(f'yupei-panel-rate: {conn} {cur[0]} -> {target[0]}', flush=True)
+    except GLib.Error as e:
+        print(f'yupei-panel-rate: apply failed: {e.message}', file=sys.stderr, flush=True)
+    return False
+
+
+def schedule(*_):
+    # Debounce: hotplug and power changes come in bursts.
+    global pending
+    if pending is None:
+        pending = GLib.timeout_add(500, apply)
+
+
+bus.signal_subscribe('org.gnome.Mutter.DisplayConfig', 'org.gnome.Mutter.DisplayConfig',
+                     'MonitorsChanged', '/org/gnome/Mutter/DisplayConfig', None, 0, schedule)
+sysbus.signal_subscribe('org.freedesktop.UPower', 'org.freedesktop.DBus.Properties',
+                        'PropertiesChanged', '/org/freedesktop/UPower', None, 0, schedule)
+sysbus.signal_subscribe('org.yupei.FocusPen', 'org.freedesktop.DBus.Properties',
+                        'PropertiesChanged', '/org/yupei/FocusPen', None, 0, schedule)
+schedule()
+GLib.MainLoop().run()

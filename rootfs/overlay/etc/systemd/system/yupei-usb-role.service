@@ -3,6 +3,7 @@ Description=Switch the USB-C port between gadget (computer) and host (mouse, key
 After=yupei-usb-gadget.service
 
 [Service]
+Slice=background.slice
 ExecStart=/usr/lib/yupei/usb-role
 Restart=always
 RestartSec=2

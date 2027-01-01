@@ -1,0 +1,6 @@
+# External monitor over USB-C (DisplayPort alt mode). Qualcomm's DP driver
+# announces plug/unplug Android-style (name=DP-1 status=connected) without
+# HOTPLUG=1, so compositors (mutter, KWin) never re-probed: a monitor only
+# worked when plugged in before login, and unplugging left GNOME stuck with
+# a phantom second display. Mark these events as hotplugs.
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ENV{name}=="DP-*", ENV{status}=="?*", ENV{HOTPLUG}="1"

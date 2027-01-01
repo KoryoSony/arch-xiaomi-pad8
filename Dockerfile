@@ -13,7 +13,7 @@
 FROM archlinux:latest
 
 RUN pacman -Syu --noconfirm --needed \
-        base-devel bc cpio git python python-setuptools openssl perl \
+        base-devel sudo bc cpio git python python-setuptools openssl perl \
         clang lld llvm kmod \
         android-tools erofs-utils e2fsprogs dosfstools mtools \
         arch-install-scripts qemu-user-static qemu-user-static-binfmt \

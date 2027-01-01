@@ -1,0 +1,5 @@
+# Xiaomi adapter -> MCA fast charging (/usr/lib/yupei/charger-auth). The PD
+# identity appears a moment after the partner, so also re-check on charger
+# status changes.
+SUBSYSTEM=="typec", ACTION=="add|change|remove", RUN+="/usr/lib/yupei/charger-auth"
+SUBSYSTEM=="power_supply", KERNEL=="usb", ACTION=="change", RUN+="/usr/lib/yupei/charger-auth"

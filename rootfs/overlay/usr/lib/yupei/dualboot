@@ -1,0 +1,39 @@
+#!/bin/sh
+# Dual boot housekeeping, run at every Linux boot from the recovery partition
+# (kernel argument yupei.dualboot; see dualboot/README.md):
+#  1. Restarts come back to Linux: the "recovery" reboot argument is the
+#     default for every reboot (systemd-shutdown reads it from
+#     /run/systemd/reboot-param). /usr/lib/yupei/reboot-android clears it.
+#  2. A pending "boot-recovery" command in misc (Android writes it for a
+#     factory reset or a failed update) would make the bootloader start
+#     recovery, i.e. Linux, on every boot: Android could never start again.
+#     Linux is not Android's recovery, so drop the command.
+#  3. Both slots' recovery partitions hold Linux: a HyperOS update rewrites
+#     the recovery of the slot it installs to. If one slot's recovery is not
+#     a Linux image any more, put our copy back (newer Linux images flashed
+#     by hand are recognised and left alone).
+set -u
+grep -qw yupei.dualboot /proc/cmdline || [ -e /dev/.yupei-initramfs/dualboot ] || exit 0
+
+mkdir -p /run/systemd
+printf recovery > /run/systemd/reboot-param
+
+misc=/dev/disk/by-partlabel/misc
+if [ -b $misc ] && dd if=$misc bs=32 count=1 2>/dev/null | grep -qa '^boot-recovery'; then
+    dd if=/dev/zero of=$misc bs=32 count=1 conv=notrunc,fsync 2>/dev/null &&
+        echo "dualboot: cleared a pending boot-recovery command from misc"
+fi
+
+img=/usr/lib/yupei/recovery.img
+[ -s $img ] || exit 0
+for s in a b; do
+    dev=/dev/disk/by-partlabel/recovery_$s
+    [ -b $dev ] || continue
+    # Header v4: the command line is at offset 44 (1536 bytes).
+    if dd if=$dev bs=1 skip=44 count=1536 2>/dev/null | grep -qa yupei.dualboot; then
+        continue
+    fi
+    echo "dualboot: recovery_$s no longer holds Linux (HyperOS update?), restoring it"
+    dd if=$img of=$dev bs=1M conv=fsync 2>/dev/null || echo "dualboot: writing recovery_$s failed"
+done
+exit 0

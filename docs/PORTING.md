@@ -26,7 +26,7 @@ ABL ── boot.img        ← ours: kernel Image + cmdline
    ├── init_boot.img   ← ours: ramdisk with /init (busybox) → switch_root
    ├── vendor_boot.img ← stock: DTB, vendor ramdisk (first-stage .ko + modules.load), bootconfig
    ├── dtbo.img        ← stock
-   └── vbmeta.img      ← stock, flashed with verification disabled
+   └── vbmeta.img      ← stock, kept unchanged
 userdata               ← ext4 Arch rootfs (fastboot-flashed sparse image)
 super (vendor_dlkm, vendor) ← untouched; contents copied into the rootfs at build time
 modem / dsp / bluetooth     ← mounted read-only at boot for remoteproc firmware
@@ -57,8 +57,9 @@ source release, or the GKI `Image` from that ROM's `boot.img` plus a custom ramd
 
 ## Bring-up order
 
-1. `./flash.sh --test`: RAM-boot, nothing written. Success = the USB NCM gadget shows
-   up and `telnet 172.16.42.1` gives a shell. `dmesg`, `/run/initramfs.log`.
+1. `./flash.sh --test` RAM-boots only the kernel: Xiaomi's bootloader ignores
+   the ramdisk in a `fastboot boot` image and uses the flashed `init_boot` instead.
+   A USB debug shell requires an Arch `init_boot` built with `yupei.debug`.
 2. Flash, boot to systemd, SSH over USB.
 3. `systemctl status systemd-modules-load`: which vendor modules fail and why
    (`dmesg | grep -iE 'disagrees|unknown symbol|firmware'`).
@@ -247,7 +248,7 @@ These are the things that broke the first boots of yupei, in order:
     (linux-msm pd-mapper; patched: it chopped the last character of a
     firmware path written without a newline) + yupei-audiopd (quic/fastrpc
     `adsprpcd audiopd adsp`, ADSP_LIBRARY_PATH=/vendor/dsp/adsp) ->
-    yupei-dsp (starts ADSP/CDSP). Result: card `tuna-mtp-snd-card` with 54
+    yupei-dsp (starts ADSP; CDSP is opt-in). Result: card `tuna-mtp-snd-card` with 54
     back-end PCMs. Playback needs the AudioReach userspace (ARGS/GSL + AGM +
     PAL) to build DSP graphs from the ACDB (vendor/etc/acdbdata,
     odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb): next stage.
@@ -293,8 +294,25 @@ These are the things that broke the first boots of yupei, in order:
 31. **Idle power by component** (screen on, 23 % backlight): 120 Hz 1.11 A,
     60 Hz 0.93 A, 30 Hz 0.83 A; backlight dominates (2 % 0.64 A, 50 % 1.8 A);
     screen off 40 mA. The panel switches 30-144 Hz modes without flicker
-    (an idle-based automatic switcher was tried and removed at the user's
-    request; the rate is whatever is set in Settings).
+    (an idle-based automatic switcher was tried and removed). The display
+    starts at 144 Hz for a new GNOME user, then remains at the user's selected
+    rate; GPU power is managed separately.
+    **Correction (2026-12-24, measured on battery over Wi-Fi):** a compositor that
+    does not set msm_drm's CRTC properties core_clk, core/llcc/dram_ab/_ib gets
+    the maximum vote: 27.8 GB/s, DDR pinned at 4237 MHz for as long as the panel
+    is on. mutter patch 0007 asks for what the mode needs: DDR 609 MHz
+    on the GNOME login screen, 2.59 -> 2.37 W. A still lock screen at 120 Hz:
+    backlight level 1 / 60 / 269 / 1000 / 2500 = 1.9 / 2.0 / 2.5 / 4.1 / 7.0 W, so
+    bright backlight is the largest consumer by far. 120 -> 60 Hz while nothing
+    moves saves 0.64 W. Screen off but awake 0.23-0.28 W. An open but silent
+    speaker stream keeps the audio DSP awake: +0.2 W with the panel off, and
+    suspend never reaches deep sleep (0 of 44 s, closed 39 of 44 s; GNOME never
+    closed it). yupei-audio-idle.service closes it before sleep.target (user
+    sessions are frozen before system-sleep hooks run); autosleep only after
+    10 min awake with the panel off, because every close/open makes the SIA91xx
+    amplifiers pop (2026-12-25). Same 60 frames/s GPU load: 510 MHz 4.9 W, 644 MHz 5.5 W,
+    1150 MHz 6.9 W; msm-adreno-tz does come down by itself. Do not vote less
+    display bandwidth than the scanout needs: a hard reset followed a run at 50 %.
 32. **Bluetooth (WCN7750 "Orne" core on /dev/ttyHS0)**: no serdev node, so
     `yupei-bluetooth` attaches it with btattach and patched modules
     (kernel/patches): hci_uart.qca_soc=wcn7850 (same HCI/TLV protocol),
@@ -337,10 +355,19 @@ These are the things that broke the first boots of yupei, in order:
     blocks /dev/dma_heap. The FFmpeg patch's GBM fallback doesn't help
     inside it: Mesa's GBM on this GPU goes through kgsl/zink (also denied),
     msm GEM_NEW + PRIME works but the dmabuf can't be mmapped (EINVAL), and
-    msm_vidc has no VIDIOC_EXPBUF (ENOTTY). So Firefox HW decode is opt-in:
-    `firefox-hw-video on` writes a /usr/local firefox.desktop that sets
-    MOZ_DISABLE_RDD_SANDBOX=1 (security trade-off, documented in the README).
-    Other players use system FFmpeg/GStreamer without a sandbox.
+    msm_vidc has no VIDIOC_EXPBUF (ENOTTY). Solved since ffmpeg pkgrel 2.3
+    without opening the sandbox: Firefox loads libavcodec in the RDD process
+    before its sandbox closes, and a constructor there (only in a process whose
+    command line ends in "rdd") forks a small helper that can do nothing but
+    hand out dma-heap buffers over a socket pair. The same constructor points
+    EGL at Mesa's software driver (/usr/share/yupei/egl-software.json), so that
+    Firefox's one-time "can I make a texture" check passes; the pictures
+    themselves go to the parent process as dma-bufs. It also needed a flush that
+    msm_vidc survives, see the head of ffmpeg/0002-*.patch. Test: seek 12 times
+    and play to the end, compare the number of pictures with the software
+    decoder (H.264 1882/1882, VP9 1028/1028, HEVC one leading picture more).
+    1080p60 H.264: media process 31 % of a core -> 6 %. VP9: Firefox always
+    prefers its own software decoder: switch VP9 in Media Source and AV1 off by policy to save battery.
 36. **Missing icons / pictures**: bubblewrap 0.11+ refuses to run setuid
     ("setuid use of bubblewrap is not supported"), and glycin (GNOME's image
     loader, used by gdk-pixbuf 2.44 for everything) didn't recognise that
@@ -373,3 +400,113 @@ These are the things that broke the first boots of yupei, in order:
     led:switch_2 drives both (switch_0 only one). The current must be set
     again before every switch-on.
 
+41. **144 Hz touch pacing**: the THP controller scans at 120 Hz, the panel
+    runs at 144 Hz, so one refresh in six got no new position and drags
+    stuttered. yupei-touchd reports a moving finger in two steps half a scan
+    apart (midpoint at once, the position ~4 ms later, timerfd), i.e. 240 Hz:
+    every refresh gets an evenly spaced position for ~4 ms of extra latency
+    while moving only. Down/up and still fingers are immediate.
+    `YUPEI_TOUCH_INTERP=0` turns it off. 144 Hz is also set on the login
+    screen (GDM greeter autostart of `yupei-refresh 144 --first-run`; it and
+    gdctl need python-gobject).
+42. **Snappiness on native GNOME**: there is no presenter to report frames,
+    so yupei-gpu-power also treats GPU work right after a touch (kinetic
+    scrolling, an animation a tap started) as interaction, for up to 3 s
+    after the last touch; while boosted it keeps every big core online
+    (core_ctl min_cpus) and gives the whole user slice (shell + apps) a
+    uclamp floor. Idle GPU checks every 100 ms. All boosts pause while the
+    case (quiet_therm) is above 43 °C, resuming below 40 °C, since Android's
+    thermal engine does not run here.
+43. **Folio cover = laptop lid**: xiaomi-hall's SW_LID. yupei-touchd lifts
+    every touch and ignores frames while it is closed (the cover lies on the
+    glass) and re-takes the baseline after it opens. `/usr/lib/yupei/cover`
+    locks, switches the panel off and keeps it off (mutter wakes it for
+    keys), parks the big clusters (core_ctl max_cpus 0), enables Wi-Fi power
+    save, and the power key is ignored. With a USB-C display connected it is
+    "docked": only touch goes off, mutter moves the desktop to the external
+    screen (udev re-checks on DRM hotplug). yupei-powerkey reads the switch
+    state at start, so booting inside the cover works too. System suspend: see 47.
+44. **Root file system check**: the initramfs mounts root read-only (rw only
+    with `yupei.debug`, for its flight recorder), so systemd-fsck-root
+    checks it before the fstab remount. The initramfs log is kept in
+    /dev/.yupei-initramfs/.
+45. **USB-only SSH passwords**: `Match LocalAddress 172.16.42.1` alone let a
+    Wi-Fi neighbour reach that address through the tablet's Wi-Fi IP. The
+    match now also requires the client to be 172.16.42.2 (the one DHCP
+    address on usb0), usb0 keeps its route without a cable, and rp_filter is
+    strict. alarm's password is expired in the image (change at first login).
+46. **Update safety**: Arch's linux-firmware is removed from the image; it
+    owned the same qcom/qca paths as the stock firmware and replaced Xiaomi's
+    files on every update. `qbootctl` is a wrapper that refuses `-s`/`-u`
+    (switching slots from Linux once left the tablet unbootable). Mesa is
+    pinned to the tested commit. mutter and ffmpeg stay in IgnorePkg: when
+    an Arch update needs a newer mutter (soname bump), pacman stops with an
+    unresolvable dependency; rebuild mutter/build-mutter.sh against the new
+    tag first.
+47. **Suspend (s2idle)**: unmasked; `SuspendState=freeze` (Android uses
+    s2idle on this SoC). `yupei-autosleep` suspends after the panel has been
+    off for 60 s (10 s with the folio closed) unless a PCM is RUNNING, the
+    USB gadget is configured (a computer), a DP display is connected or a
+    logind sleep block inhibitor exists. `system-sleep/yupei` arms the power
+    key, hall and charger as wake sources, detaches Bluetooth (the UART
+    attach doesn't survive), sets a 30 min RTC alarm on battery so
+    battery-guard can still power off an emptying tablet (after such a wake
+    the panel is kept dark and it sleeps again 15 s later), and makes
+    yupei-touchd re-baseline (SIGUSR1). It writes
+    /var/lib/yupei/suspend-pending before suspending; if that file survives
+    to the next boot, yupei-suspend-guard creates /etc/yupei/no-suspend and
+    masks suspend at runtime, so a failed resume happens once.
+48. **Thermals**: HyperOS runs Xiaomi's mi_thermald (encrypted rules in
+    /vendor/etc/thermal-map.conf; Qualcomm's thermal-engine is disabled).
+    /vendor/etc/thermald-devices.conf names its knobs: cooling devices
+    cpu-cluster1..3 and gpu, charger_thermal/wired_chg_curr (µA, stock
+    22000000) and more. `/usr/lib/yupei/thermal` drives those from the
+    hottest quiet_therm in six levels (41/43/45/47/50 °C, 2 °C hysteresis)
+    and writes thermal_message/boot_complete=2 like Android's init.
+    yupei-gpu-power stops holding clock floors from level 2.
+49. **Fast charging**: MCA gates its high-power modes on
+    /sys/class/qcom-battery/pd_verifed, which batterysecret sets on Android
+    after authenticating the adapter over PD. charger-auth (udev) sets it for
+    partners whose PD identity has Xiaomi's VID 0x2717. Optional charge limit
+    via charge_interface/charge_enable in battery-guard, re-enabled on unplug.
+50. **UFS power**: clkgate_enable, clkscale_enable and auto_hibern8 5000
+    (µs), as Xiaomi's init.target.rc sets them (qcom-power-tune).
+51. **Cameras**: no libcamera/CamX. A direct user of Qualcomm's driver (not in this repository) drives /dev/video0
+    (CRM), /dev/video1 (sync/mem) and the v4l-subdevs directly: sensor ->
+    CSIPHY -> IFE-lite RDI0, 10-bit packed Bayer into dma-bufs. This kernel
+    leaves CSID path cfg1 to user space (CAM_IFE_CSID_CAP_SKIP_PATH_CFG1), so
+    every ISP packet carries a CSID command buffer (meta 18) that writes
+    0x510 = 1<<15. Subdev nodes come in any order: pick the sensor by
+    slot_info. Back OV13B10 id 0x0d42 (BGGR) + CN3927V lens motor (slave
+    0x18, position register 3), front OV08D10 id 0x5608 (RGGB). Stop the ISP
+    before the sensor. Colour is done on the GPU from Xiaomi's tuning files.
+
+54. **Touch chip at rest**: after 500 ms without a touch `yupei-touchd` sends the
+    chip's idle commands as HyperOS does (1071=1, 250 ms later 1000=1) and wakes it
+    with 1000=0 on a finger's signal: 120 -> <1 interrupts/s with the panel on.
+    YUPEI_TOUCH_IDLE_MS=0 switches it off. Real taps after a pause: to be confirmed.
+55. **Log**: the journal is capped at 200 MB. The pen service logged every slide event
+    and the camera service restarted for ever for users without camera rights: both fixed.
+57. **Sleep that lasts (2026-12-26)**: with the cover closed 127 of 132 suspends
+    ended after 0.5 s, each restarting Wi-Fi and Bluetooth, one every 11 s. The
+    keyboard folio's MCU (nanosic 803, IRQ `8030_io_irq`) goes to sleep on the
+    display driver's *final* panel-off event, and msm_drm drops that event when
+    the connector is detached in the same commit as ACTIVE=0. A compositor must
+    switch off in two commits. autosleep now backs off after
+    two sleeps under 20 s, and suspend-guard disables suspend only after two
+    suspends in a row that never came back (a flat battery looked the same).
+    Check: /run/yupei/wake.log and `qcom_stats/{cxsd,aosd}`.
+58. **Half the pictures of every hardware-decoded film**: the V4L2 decoder
+    returned pictures with duration 0; Firefox takes such a picture for over as
+    soon as it is due and showed 30 of 60 per second. The ffmpeg patch
+    (pkgrel 2.4) keeps the packets' durations by timestamp.
+59. **Monitor and the panel's rate**: msm_drm can refuse a panel rate (50 Hz
+    beside a 1440p165 monitor: E2BIG). The compositor must go back to the old
+    mode, or every later flip fails and the screen stands still. When the plug is
+    out the connector still has to be detached together with its CRTC, or the
+    commit fails (EINVAL) and the monitor's pipeline stays on. Test without a
+    monitor by refusing the 50 Hz mode.
+60. **Measured and not worth changing (2026-12-26)**: KGSL idle_timer 30 s or
+    80 ms (same), sensor rate (the hub does not go below 26 Hz; 10-20 mW), CPU
+    floors while touching (3 % less without, seven times the late frames).
+    For about 4 minutes after a boot both Arch and HyperOS draw some 1.5 W more.

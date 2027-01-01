@@ -3,7 +3,6 @@ Description=Mark this A/B boot slot successful (else the bootloader stops bootin
 # Android's boot control does this after each boot; without it every Arch boot
 # uses one of the slot's 7 retries, then the bootloader stays in fastboot.
 After=local-fs.target
-ConditionPathExists=/usr/local/bin/qbootctl
 
 [Service]
 Type=oneshot

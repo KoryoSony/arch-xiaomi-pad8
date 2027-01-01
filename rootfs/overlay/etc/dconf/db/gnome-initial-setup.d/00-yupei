@@ -8,5 +8,6 @@ scaling-factor=uint32 2
 
 [org/gnome/settings-daemon/plugins/power]
 power-button-action='nothing'
+ambient-enabled=true
 sleep-inactive-ac-type='nothing'
 sleep-inactive-battery-type='nothing'

@@ -1,0 +1,208 @@
+--- a/src/backends/native/meta-onscreen-native.c	2026-12-03 20:37:25.771374151 +0000
++++ b/src/backends/native/meta-onscreen-native.c	2026-12-03 20:37:25.772383459 +0000
+@@ -29,6 +29,11 @@
+ 
+ #include "backends/native/meta-onscreen-native.h"
+ 
++#include <math.h>
++#include <stdlib.h>
++
++#include "clutter/clutter-stage-view-private.h"
++
+ #include <glib/gstdio.h>
+ #include <drm_fourcc.h>
+ 
+@@ -160,6 +165,16 @@
+   gboolean vrr_allowed;
+   gboolean vrr_enabled;
+ 
++  /* yupei: panel refresh follows the content, like Android's SurfaceFlinger
++   * refresh-rate selection (see dfps_frame ()). */
++  struct {
++    MetaCrtcMode *high;     /* the mode the monitor config chose */
++    MetaCrtcMode *low;      /* same size, ~60 Hz; NULL = off */
++    int64_t last_frame_us;
++    gboolean want_low;
++    guint idle_id;
++  } dfps;
++
+   MetaRendererView *view;
+ 
+   GSource *render_source;
+@@ -1674,6 +1689,159 @@
+   return NULL;
+ }
+ 
++/* yupei: content-driven refresh rate ("dynamic fps"). The DSI panel changes
++ * its rate seamlessly (vertical porch), and the kernel treats a same-size
++ * mode change as a seamless update. So instead of a monitor reconfiguration
++ * (monitors-changed, a shell relayout: a visible stall and lost taps), the
++ * CRTC mode is swapped inside the next frame's own atomic commit, without
++ * touching the monitor configuration that was asked for:
++ *  - two composited frames within DFPS_BURST_US: something animates or a
++ *    finger moves: the configured (high) rate, from that frame on;
++ *  - no frame for DFPS_IDLE_MS: the ~60 Hz mode, applied with one repaint.
++ * A lone frame (cursor blink, clock tick) stays on the low rate. Mutter's
++ * frame clock follows the new rate through the frame info refresh rate.
++ * MUTTER_DFPS_LOW_HZ (0 = off, default 60), MUTTER_DFPS_IDLE_MS (1000). */
++#define DFPS_BURST_US (25 * 1000)
++
++static int
++dfps_low_hz (void)
++{
++  static int hz = -1;
++  const char *e;
++
++  if (hz < 0)
++    hz = (e = g_getenv ("MUTTER_DFPS_LOW_HZ")) ? atoi (e) : 60;
++  return hz;
++}
++
++static int
++dfps_idle_ms (void)
++{
++  static int ms = -1;
++  const char *e;
++
++  if (ms < 0)
++    ms = (e = g_getenv ("MUTTER_DFPS_IDLE_MS")) ? MAX (atoi (e), 100) : 1000;
++  return ms;
++}
++
++static void
++dfps_learn (MetaOnscreenNative *onscreen_native,
++            MetaCrtcMode       *cur)
++{
++  const MetaOutputInfo *output_info =
++    meta_output_get_info (onscreen_native->output);
++  const MetaCrtcModeInfo *cur_info = meta_crtc_mode_get_info (cur);
++  MetaCrtcMode *low = NULL;
++  float best = G_MAXFLOAT;
++  int low_hz = dfps_low_hz ();
++  unsigned int i;
++
++  onscreen_native->dfps.high = cur;
++  onscreen_native->dfps.low = NULL;
++  if (low_hz <= 0 || cur_info->refresh_rate <= low_hz + 1 || fabsf (cur_info->refresh_rate - 120) < 2 ||
++      output_info->connector_type != META_CONNECTOR_TYPE_DSI)
++    return;
++
++  for (i = 0; i < output_info->n_modes; i++)
++    {
++      MetaCrtcMode *mode = output_info->modes[i];
++      const MetaCrtcModeInfo *info = meta_crtc_mode_get_info (mode);
++      float d;
++
++      if (info->width != cur_info->width || info->height != cur_info->height ||
++          info->refresh_rate >= cur_info->refresh_rate - 1)
++        continue;
++      d = fabsf (info->refresh_rate - low_hz);
++      if (d < best)
++        {
++          best = d;
++          low = mode;
++        }
++    }
++  if (low && best < 2)
++    onscreen_native->dfps.low = low;
++}
++
++static gboolean
++dfps_idle_cb (gpointer user_data)
++{
++  MetaOnscreenNative *onscreen_native = user_data;
++  int64_t idle_us = g_get_monotonic_time () - onscreen_native->dfps.last_frame_us;
++
++  if (idle_us < (int64_t) dfps_idle_ms () * 1000)
++    return G_SOURCE_CONTINUE;   /* checked again after another period */
++
++  onscreen_native->dfps.idle_id = 0;
++  onscreen_native->dfps.want_low = TRUE;
++  if (onscreen_native->view)
++    {
++      clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (onscreen_native->view), NULL);
++      clutter_stage_view_schedule_update (CLUTTER_STAGE_VIEW (onscreen_native->view));
++    }
++  return G_SOURCE_REMOVE;
++}
++
++/* Called for every composited frame, before its CRTC flip is added. */
++static void
++dfps_frame (CoglOnscreen              *onscreen,
++            MetaKmsUpdate             *kms_update,
++            MetaRendererNativeGpuData *renderer_gpu_data)
++{
++  MetaOnscreenNative *onscreen_native = META_ONSCREEN_NATIVE (onscreen);
++  MetaCrtcConfig *crtc_config =
++    (MetaCrtcConfig *) meta_crtc_get_config (onscreen_native->crtc);
++  int64_t now_us = g_get_monotonic_time ();
++  int64_t since_us = now_us - onscreen_native->dfps.last_frame_us;
++  MetaCrtcMode *target = NULL;
++
++  if (!crtc_config || !crtc_config->mode)
++    return;
++
++  /* A new monitor configuration (or the first frame): learn its modes. */
++  if (crtc_config->mode != onscreen_native->dfps.high &&
++      (!onscreen_native->dfps.low || crtc_config->mode != onscreen_native->dfps.low))
++    {
++      dfps_learn (onscreen_native, crtc_config->mode);
++      onscreen_native->dfps.want_low = FALSE;
++    }
++
++  if (!onscreen_native->dfps.low)
++    return;
++
++  if (onscreen_native->dfps.want_low)
++    {
++      onscreen_native->dfps.want_low = FALSE;
++      if (crtc_config->mode == onscreen_native->dfps.high)
++        target = onscreen_native->dfps.low;
++    }
++  else if (crtc_config->mode == onscreen_native->dfps.low &&
++           since_us < DFPS_BURST_US)
++    {
++      target = onscreen_native->dfps.high;
++    }
++  else
++    {
++      onscreen_native->dfps.last_frame_us = now_us;
++    }
++
++  if (target)
++    {
++      meta_topic (META_DEBUG_KMS, "dfps: %s -> %.0f Hz",
++                  meta_output_get_name (onscreen_native->output),
++                  meta_crtc_mode_get_info (target)->refresh_rate);
++      crtc_config->mode = target;
++      meta_onscreen_native_set_crtc_mode (onscreen, kms_update, renderer_gpu_data);
++      onscreen_native->dfps.last_frame_us = now_us;
++    }
++
++  if (crtc_config->mode == onscreen_native->dfps.high &&
++      !onscreen_native->dfps.idle_id)
++    onscreen_native->dfps.idle_id = g_timeout_add (dfps_idle_ms (),
++                                                   dfps_idle_cb,
++                                                   onscreen_native);
++}
++
+ static void
+ ensure_crtc_modes (CoglOnscreen  *onscreen,
+                    MetaKmsUpdate *kms_update)
+@@ -1689,6 +1857,8 @@
+   if (meta_renderer_native_pop_pending_mode_set (renderer_native,
+                                                  onscreen_native->view))
+     meta_onscreen_native_set_crtc_mode (onscreen, kms_update, renderer_gpu_data);
++  else
++    dfps_frame (onscreen, kms_update, renderer_gpu_data);
+ }
+ 
+ static void
+@@ -3988,6 +4158,7 @@
+ 
+   g_clear_pointer (&onscreen_native->next_frame_ready_source, g_source_destroy);
+   g_clear_pointer (&onscreen_native->render_source, g_source_destroy);
++  g_clear_handle_id (&onscreen_native->dfps.idle_id, g_source_remove);
+   meta_onscreen_native_detach (onscreen_native);
+ 
+   meta_onscreen_native_discard_pending_swaps (onscreen);

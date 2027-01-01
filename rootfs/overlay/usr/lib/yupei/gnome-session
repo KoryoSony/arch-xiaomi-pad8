@@ -21,7 +21,16 @@ export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
 # images at all, so no icons. Run the loaders unsandboxed instead.
 export GLYCIN_DISABLE_SANDBOX=1
 # Panel refresh: 30/48/50/60/90/120/144 Hz modes exist at 3200x2136.
-export YUPEI_REFRESH=${YUPEI_REFRESH:-144}
+# 120 Hz by default: the touch controller reports 120 Hz (THP frames), so
+# drags move once per refresh. At 144 Hz every fifth refresh repeated the
+# previous position and drags looked uneven. YUPEI_REFRESH=144 still works.
+export YUPEI_REFRESH=${YUPEI_REFRESH:-120}
+# Mutter's own frame rate for the virtual monitor. Its screencast skips any
+# frame that comes sooner than 1/refresh after the previous one, so at exactly
+# the panel rate timing jitter drops about 1 frame in 5 (114 of 144 fps).
+# Rendering at 5/3 of the panel rate lets every vblank get a fresh frame; the
+# presenter shows only the newest frame per vblank.
+export YUPEI_RENDER_HZ=${YUPEI_RENDER_HZ:-$((YUPEI_REFRESH * 5 / 3))}   # 120 -> 200, 144 -> 240
 # GPU: Mesa built by mesa/build-mesa.sh (Turnip on KGSL + Zink, Adreno 825)
 # in /opt/mesa-yupei. `touch /etc/yupei/no-gpu` falls back to llvmpipe.
 M=/opt/mesa-yupei
@@ -75,5 +84,7 @@ exec dbus-run-session -- sh -c '
     # gnome-session stand-in for the power menu, and the power key handler.
     ( while true; do gjs -m /usr/lib/yupei/yupei-session-manager.js; sleep 2; done ) &
     ( while true; do YUPEI_POWERKEY_SHORT=/usr/lib/yupei/screen-toggle YUPEI_COVER=true yupei-powerkey; sleep 2; done ) &
-    exec gnome-shell --headless --virtual-monitor 3200x2136@$YUPEI_REFRESH --no-x11
+    # Utilisation floor for the compositor only (-R: apps it starts do not
+    # inherit it), so input and frames are not handled at the lowest clock.
+    exec uclampset -m ${YUPEI_SHELL_UCLAMP_MIN:-384} -R gnome-shell --headless --virtual-monitor 3200x2136@$YUPEI_RENDER_HZ --no-x11
 '

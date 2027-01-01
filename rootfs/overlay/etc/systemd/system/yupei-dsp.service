@@ -1,5 +1,5 @@
 [Unit]
-Description=Start the ADSP and CDSP
+Description=Start the ADSP (CDSP only when requested)
 DefaultDependencies=no
 After=yupei-firmware.service yupei-pd-mapper.service yupei-audiopd.service yupei-sensorspd.service
 Wants=yupei-pd-mapper.service yupei-audiopd.service yupei-sensorspd.service

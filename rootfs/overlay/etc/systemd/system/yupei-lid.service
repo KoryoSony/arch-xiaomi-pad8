@@ -1,0 +1,12 @@
+[Unit]
+Description=Cover detection by tilt (backup for the cover magnet)
+After=systemd-logind.service iio-sensor-proxy.service yupei-powerkey.service
+
+[Service]
+Slice=background.slice
+ExecStart=/usr/local/bin/yupei-lid
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical.target

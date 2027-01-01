@@ -38,6 +38,13 @@ perl -0pe '
     s{(key="connectivity_proxy_enabled" value =")true}{${1}false};
     s{(key="signal_handler" value =")true}{${1}false};
     s{(key="logging_level" value =")0xF}{${1}3};
+    # Speaker: Qualcomm speaker protection expects WSA amplifiers (it looks
+    # for "SpkrLeft/Right WSA Temp" controls and its calibration fails here:
+    # the Pad 8 has four SIA91xx smart PAs). With it in the DSP path only the
+    # first two TDM slots (both left amps) played. The SIA91xx protect
+    # themselves (smart PAs with their own limiter).
+    s{(<back_end_name>TDM-LPAIF-RX-PRIMARY</back_end_name>(?:(?!</out-device>).)*?<speaker_protection_enabled>)1}{${1}0}s
+        or die "no speaker protection flag\n";
 ' "$O/audio/sku_tuna/resourcemanager_tuna_mtp.xml" > "$E/resourcemanager_tuna_mtp.xml"
 
 tar -C "$T" -czf "$OUT/audioreach-yupei-configs.tar.gz" etc

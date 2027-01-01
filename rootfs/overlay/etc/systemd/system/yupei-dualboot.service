@@ -1,0 +1,13 @@
+[Unit]
+Description=Dual boot: restarts return to Linux, keep Linux in both recovery slots
+ConditionKernelCommandLine=|yupei.dualboot
+ConditionPathExists=|/dev/.yupei-initramfs/dualboot
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/yupei/dualboot
+
+[Install]
+WantedBy=multi-user.target

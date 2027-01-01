@@ -1,0 +1,5 @@
+# Xiaomi Pad 8 panel: raw backlight 0-4095, but 2047 is the normal maximum
+# (mi,mdss-dsi-fac-bl-max-level); above it is the sunlight boost (HBM), which
+# draws several watts more and heats the panel. Mutter's brightness slider
+# (patch 0005) tops out here.
+SUBSYSTEM=="backlight", KERNEL=="panel0-backlight", ENV{MUTTER_BACKLIGHT_RAW_MAX}="2047"

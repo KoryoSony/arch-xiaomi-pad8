@@ -12,6 +12,7 @@
 //               /usr/lib/yupei/cover).
 // Build: gcc -O2 -static -o yupei-powerkey yupei-powerkey.c
 #include <fcntl.h>
+#include <errno.h>
 #include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
@@ -77,6 +78,15 @@ static int open_input(const char *want)
 	return -1;
 }
 
+// Current SW_LID state of the hall device, or -1.
+static int lid_state(int f)
+{
+	unsigned long sw[SW_MAX / (8 * sizeof(long)) + 1] = {0};
+	if (f < 0 || ioctl(f, EVIOCGSW(sizeof sw), sw) < 0)
+		return -1;
+	return sw[SW_LID / (8 * sizeof(long))] >> (SW_LID % (8 * sizeof(long))) & 1;
+}
+
 int main(void)
 {
 	struct pollfd p[2] = {
@@ -87,31 +97,72 @@ int main(void)
 		fprintf(stderr, "yupei-powerkey: pmic_pwrkey not found\n");
 	if (p[1].fd < 0)
 		fprintf(stderr, "yupei-powerkey: xiaomi-hall not found\n");
-	if (p[0].fd < 0 && p[1].fd < 0)
-		return 1;
 	const char *short_cmd = env_or("YUPEI_POWERKEY_SHORT", "/usr/lib/yupei/power-short");
 	const char *long_cmd = env_or("YUPEI_POWERKEY_LONG", "/usr/lib/yupei/power-long");
 	const char *cover_cmd = env_or("YUPEI_COVER", "/usr/lib/yupei/cover");
 	signal(SIGCHLD, SIG_IGN);
 	long down = -1;
 	int long_fired = 0, was_on = 1;
+	// Cover already closed at start (booted inside the folio) or changed
+	// while the device was away: act on the state, not only on events.
+	int lid = 0, lid_fd_seen = -1;
 	for (;;) {
-		int timeout = -1;
+		// Input devices may appear after this service starts or be replaced
+		// when their driver restarts. Retry without restarting the service.
+		if (p[0].fd < 0)
+			p[0].fd = open_input("pmic_pwrkey");
+		if (p[1].fd < 0)
+			p[1].fd = open_input("xiaomi-hall");
+		if (p[1].fd >= 0 && p[1].fd != lid_fd_seen) {
+			lid_fd_seen = p[1].fd;
+			int l = lid_state(p[1].fd);
+			if (l >= 0 && l != lid) {
+				lid = l;
+				spawn(cover_cmd, lid ? "close" : "open");
+			}
+		}
+		int timeout = (p[0].fd < 0 || p[1].fd < 0) ? 2000 : -1;
 		if (down >= 0 && !long_fired) {
-			timeout = (int)(LONG_MS - (now_ms() - down));
-			if (timeout < 0)
+			long remaining = LONG_MS - (now_ms() - down);
+			if (remaining <= 0)
 				timeout = 0;
+			else if (timeout < 0 || remaining < timeout)
+				timeout = (int)remaining;
 		}
 		int r = poll(p, 2, timeout);
-		if (r == 0 && down >= 0 && !long_fired) {   // held long enough
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			perror("yupei-powerkey: poll");
+			return 1;
+		}
+		if (down >= 0 && !long_fired && now_ms() - down >= LONG_MS) {
 			long_fired = 1;
 			spawn(long_cmd, NULL);
-			continue;
 		}
 		for (int i = 0; i < 2; i++) {
-			struct input_event e;
-			if (!(p[i].revents & POLLIN) || read(p[i].fd, &e, sizeof e) != sizeof e)
+			if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				close(p[i].fd);
+				p[i].fd = -1;
+				if (i == 0)
+					down = -1;
+				else
+					lid_fd_seen = -1;
 				continue;
+			}
+			struct input_event e;
+			if (!(p[i].revents & POLLIN))
+				continue;
+			ssize_t n = read(p[i].fd, &e, sizeof e);
+			if (n != sizeof e) {
+				close(p[i].fd);
+				p[i].fd = -1;
+				if (i == 0)
+					down = -1;
+				else
+					lid_fd_seen = -1;
+				continue;
+			}
 			if (i == 0 && e.type == EV_KEY && e.code == KEY_POWER) {
 				if (e.value == 1) {
 					was_on = panel_on();
@@ -122,8 +173,10 @@ int main(void)
 						spawn(short_cmd, was_on ? "on" : "off");
 					down = -1;
 				}
-			} else if (i == 1 && e.type == EV_SW && e.code == SW_LID) {
-				spawn(cover_cmd, e.value ? "close" : "open");
+			} else if (i == 1 && e.type == EV_SW && e.code == SW_LID &&
+				   (e.value != 0) != lid) {
+				lid = e.value != 0;
+				spawn(cover_cmd, lid ? "close" : "open");
 			}
 		}
 	}

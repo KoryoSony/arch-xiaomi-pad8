@@ -1,0 +1,4 @@
+Settings of the Xiaomi Pad 8 services:
+  charge-limit   a number from 50 to 99: charging stops there
+  no-suspend     (made by yupei-suspend-guard) never suspend
+  verbose-boot   show the boot messages

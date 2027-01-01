@@ -1,0 +1,14 @@
+#!/bin/sh
+# One PipeWire at a time on the audio DSP. A second one (another user logged in)
+# resets the DSP's streams under the first; the DSP then reads memory that is gone
+# and the kernel panics (arm-smmu, SID 0x1001; twice on 2026-12-24).
+# The first server holds the lock until it ends. Any other runs without a sound
+# card and is started again once the lock is free.
+L=/run/yupei/audio.lock
+exec 9<$L || exec /usr/bin/pipewire -P '{ yupei.dsp = false }'
+if flock -n 9; then
+    exec /usr/bin/pipewire -P '{ yupei.dsp = true }'
+fi
+exec 9<&-
+(flock $L true && exec systemctl --user --no-block restart pipewire.service) &
+exec /usr/bin/pipewire -P '{ yupei.dsp = false }'

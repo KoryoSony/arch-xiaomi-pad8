@@ -14,3 +14,4 @@ cd "$B"
 sudo -u builder makepkg -s -A --noconfirm --nocheck --skippgpcheck
 cp "$B"/ffmpeg-*.pkg.tar.* "$OUT/"
 ls -la "$OUT"/ffmpeg-*.pkg.tar.*
+[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$B"

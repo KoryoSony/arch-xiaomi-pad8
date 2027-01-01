@@ -1,0 +1,6 @@
+#!/bin/sh
+# systemd has no CPUUClampMax= directive; write the cgroup v2 control after
+# systemd creates background.slice. 60% is in the kernel's 0..100% format.
+p=/sys/fs/cgroup/background.slice/cpu.uclamp.max
+[ -w "$p" ] || exit 0
+printf '60.00\n' > "$p"

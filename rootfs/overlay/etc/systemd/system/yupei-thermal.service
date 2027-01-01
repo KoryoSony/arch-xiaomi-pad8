@@ -1,0 +1,11 @@
+[Unit]
+Description=Case temperature control (CPU/GPU limits, charge current), in place of mi_thermald
+After=systemd-modules-load.service yupei-power-tuning.service
+
+[Service]
+ExecStart=/usr/lib/yupei/thermal
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

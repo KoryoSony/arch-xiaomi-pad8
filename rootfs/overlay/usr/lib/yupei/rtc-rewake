@@ -1,0 +1,10 @@
+#!/bin/sh
+# After a battery-check wake (system-sleep/yupei): GNOME switches the panel on
+# when the system resumes; switch it off again at once unless the user woke
+# the tablet in the meantime (power key, cover: they remove the marker).
+. /usr/lib/yupei/screen-power
+for i in 1 2 3 4 5; do
+    [ -e /run/yupei/rtc-wake ] || exit 0
+    panel_power off && exit 0
+    sleep 1
+done

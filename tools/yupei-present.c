@@ -134,7 +134,7 @@ static void kms_init(void)
 		struct drm_mode_create_dumb cd = { .width = mode.hdisplay, .height = mode.vdisplay, .bpp = 32 };
 		kio(DRM_IOCTL_MODE_CREATE_DUMB, &cd, "CREATE_DUMB");
 		struct drm_mode_fb_cmd2 fb = { .width = cd.width, .height = cd.height,
-					       .pixel_format = DRM_FORMAT_XRGB8888 };
+					       .pixel_format = DRM_FORMAT_XBGR8888 };
 		fb.handles[0] = cd.handle;
 		fb.pitches[0] = cd.pitch;
 		kio(DRM_IOCTL_MODE_ADDFB2, &fb, "ADDFB2");
@@ -214,7 +214,8 @@ static void frame_buffer(void *d, struct zwlr_screencopy_frame_v1 *f, uint32_t f
 {
 	if (shm_buf)
 		return;
-	if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888) {
+	if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888 &&
+	    fmt != WL_SHM_FORMAT_XBGR8888 && fmt != WL_SHM_FORMAT_ABGR8888) {
 		fprintf(stderr, "yupei-present: unsupported shm format %u\n", fmt);
 		exit(1);
 	}
@@ -279,7 +280,18 @@ static void blit(struct dumb *dst)
 	uint32_t h = shm_h < mode.vdisplay ? shm_h : mode.vdisplay;
 	for (uint32_t y = 0; y < h; y++) {
 		uint32_t sy = y_invert ? shm_h - 1 - y : y;
-		memcpy(dst->map + (size_t)y * dst->pitch, shm_map + (size_t)sy * shm_stride, w * 4);
+		uint8_t *out = dst->map + (size_t)y * dst->pitch;
+		const uint8_t *in = shm_map + (size_t)sy * shm_stride;
+		if (shm_fmt == WL_SHM_FORMAT_XRGB8888 || shm_fmt == WL_SHM_FORMAT_ARGB8888) {
+			for (uint32_t x = 0; x < w; x++) {
+				out[x * 4 + 0] = in[x * 4 + 2];
+				out[x * 4 + 1] = in[x * 4 + 1];
+				out[x * 4 + 2] = in[x * 4 + 0];
+				out[x * 4 + 3] = 0xff;
+			}
+		} else {
+			memcpy(out, in, w * 4);
+		}
 	}
 }
 
@@ -305,8 +317,14 @@ int main(void)
 		struct zwlr_screencopy_frame_v1 *f = zwlr_screencopy_manager_v1_capture_output(copier, 1, output);
 		zwlr_screencopy_frame_v1_add_listener(f, &frame_listener, NULL);
 		frame_done = frame_failed = 0;
-		while (!shm_buf && !frame_failed && wl_display_dispatch(dpy) != -1)
-			;
+		while (!shm_buf && !frame_failed) {
+			if (wl_display_dispatch(dpy) == -1)
+				die("wayland connection lost");
+		}
+		if (frame_failed) {
+			zwlr_screencopy_frame_v1_destroy(f);
+			continue;
+		}
 		// copy_with_damage waits until the output changes: no busy polling.
 		if (first)
 			zwlr_screencopy_frame_v1_copy(f, shm_buf);

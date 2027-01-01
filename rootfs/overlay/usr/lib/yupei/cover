@@ -1,8 +1,123 @@
-#!/bin/sh
-# Native GNOME: magnetic cover (xiaomi-hall lid switch, from yupei-powerkey).
-# Closed -> lock and switch the panel off; opened -> switch it on (lock screen).
+#!/bin/bash
+# Folio cover (xiaomi-hall SW_LID, from yupei-powerkey): behave like a laptop
+# lid. $1 = close | open.
+#
+# Closed, no external display: lock, switch the panel off and go into the
+# low-power state: touch input off (yupei-touchd follows the cover itself,
+# the cover lies on the glass), big CPU cores parked, GPU at its lowest clock
+# (yupei-gpu-power), Wi-Fi power save, power key ignored (a press through the
+# cover in a bag must not wake it). yupei-autosleep then suspends (s2idle)
+# 10 s later, unless audio is playing, a computer is on the USB cable or
+# something holds a sleep inhibitor; opening the cover wakes it.
+# Closed with an external display (USB-C DP): "docked". mutter moves the
+# desktop to the external screen by itself (UPower reports the lid); only
+# touch is off.
+# Opened: everything back, panel on at the lock screen.
+# A quick close+open starts both at once: run them one at a time, or "close"
+# can finish last and leave the cover marked closed (power key then ignored).
+mkdir -p /run/yupei
+exec 9>/run/yupei/cover.lock
+flock 9
+
 . /usr/lib/yupei/screen-power
+
+STATE=/run/yupei
+FLAG=$STATE/lid-closed
+mkdir -p $STATE
+
+docked() {
+    for s in /sys/class/drm/card*-DP-*/status; do
+        [ "$(cat "$s" 2>/dev/null)" = connected ] && return 0
+    done
+    return 1
+}
+
+# Park/unpark the big clusters (first CPU 5: two cores, 7: the prime core).
+cores() {   # cores park|restore
+    for cpu in 5 7; do
+        f=/sys/devices/system/cpu/cpu$cpu/core_ctl/max_cpus
+        [ -w "$f" ] || continue
+        if [ "$1" = park ]; then
+            [ -e $STATE/max_cpus.$cpu ] || cat "$f" > $STATE/max_cpus.$cpu
+            echo 0 > "$f"
+        elif [ -e $STATE/max_cpus.$cpu ]; then
+            cat $STATE/max_cpus.$cpu > "$f"
+            rm -f $STATE/max_cpus.$cpu
+        fi
+    done
+}
+
+wifi_powersave() {   # on|restore
+    command -v iw >/dev/null || return 0
+    for d in /sys/class/net/*/wireless; do
+        [ -d "$d" ] || continue
+        dev=$(basename "$(dirname "$d")")
+        if [ "$1" = on ]; then
+            [ -e $STATE/wifi-ps.$dev ] ||
+                iw dev "$dev" get power_save 2>/dev/null | sed -n 's/.*: *//p' > $STATE/wifi-ps.$dev
+            iw dev "$dev" set power_save on 2>/dev/null
+        elif [ -e $STATE/wifi-ps.$dev ]; then
+            [ "$(cat $STATE/wifi-ps.$dev)" = off ] && iw dev "$dev" set power_save off 2>/dev/null
+            rm -f $STATE/wifi-ps.$dev
+        fi
+    done
+}
+
+# $1 = close | open | recheck (an external display was plugged or unplugged:
+# udev, 70-yupei-cover.rules).
 case $1 in
-    close) lock_and_blank ;;
-    open)  panel_power on ;;
+    recheck)
+        [ -e $STATE/cover-closed ] || exit 0
+        if [ -e $FLAG ] && docked; then
+            # Docked now: give the desktop back, mutter uses the external screen.
+            rm -f $FLAG; cores restore; wifi_powersave restore
+        elif [ ! -e $FLAG ] && ! docked; then
+            # Not from udev's own process: it would kill the panel watcher.
+            exec systemd-run --quiet --no-block --collect /usr/lib/yupei/cover close
+        fi
+        ;;
+    close)
+        touch $STATE/cover-closed
+        if docked; then
+            echo "cover closed, external display connected: docked"
+            exit 0
+        fi
+        # Closed already when the tablet started, never seen moving: the sensor
+        # could be wrong, and then the tablet would look dead. The power key
+        # still opens it in that case (power-short).
+        [ "$(cut -d. -f1 /proc/uptime)" -lt 60 ] && touch $STATE/lid-boot
+        touch $FLAG
+        lock_and_blank
+        # Keep the panel off while the cover stays closed: booted inside the
+        # cover (no desktop to ask yet), or mutter woke it for a volume key
+        # or a keyboard press. One check every 2 s, only while closed.
+        pid=$(cat $STATE/cover-watch.pid 2>/dev/null)
+        if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+            (
+                exec 8<> <(:)      # waits without starting a process
+                while [ -e $FLAG ]; do
+                    read -r -t 2 -u 8 _
+                    [ -e $FLAG ] || break
+                    for d in /sys/class/drm/card*-DSI-*/dpms; do dpms=; read -r dpms < "$d"; break; done 2>/dev/null
+                    if [ "$dpms" != Off ]; then
+                        . /usr/lib/yupei/screen-power
+                        panel_power off
+                    fi
+                done
+                rm -f $STATE/cover-watch.pid
+            ) 9>&- &
+            echo $! > $STATE/cover-watch.pid
+        fi
+        cores park
+        wifi_powersave on
+        ;;
+    open)
+        rm -f $STATE/cover-closed $STATE/rtc-wake $STATE/lid-boot
+        [ -e $FLAG ] || { panel_power on; exit 0; }
+        rm -f $FLAG
+        cores restore
+        wifi_powersave restore
+        panel_power on
+        ;;
+    *) echo "usage: cover close|open|recheck" >&2; exit 2 ;;
 esac

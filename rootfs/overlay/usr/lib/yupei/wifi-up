@@ -3,17 +3,35 @@
 # WPSS (init.vendor.wlan.rc), then the HAL loads qca_cld3 and writes "ON" to
 # /dev/wlan. Needs /vendor/etc/wifi (driver ini) and persist (MAC address:
 # this Wi-Fi-only tablet has no modem DMS service to provide it).
+# Safe to run again (the unit restarts it when wlan0 did not appear).
 I=/sys/kernel/icnss
+wlan0() { [ -e /sys/class/net/wlan0 ]; }
+wlan0 && { echo "wlan0 already up"; exit 0; }
+wpss_running() {
+    for r in /sys/class/remoteproc/remoteproc*; do
+        case $(cat $r/name 2>/dev/null) in
+            *wpss*) [ "$(cat $r/state)" = running ] && return 0 ;;
+        esac
+    done
+    return 1
+}
 [ -e $I/wpss_boot ] || { echo "icnss2 not loaded"; exit 1; }
+if ! wpss_running; then
 echo 1000 > $I/wlan_en_delay
+# Watch for the firmware's "ready" line from now on (dmesg -W: new messages
+# only). Grepping the whole buffer afterwards missed it when other drivers
+# and the journal (ForwardToKMsg) had already pushed it out.
+timeout 5 dmesg -W 2>/dev/null | grep -m1 -q "WLAN FW Initialization done" &
+watch=$!
 echo 1 > $I/wpss_boot
-for i in $(seq 1 60); do
-    dmesg | grep -q "WLAN FW Initialization done" && break
-    sleep 0.5
-done
+# It comes after ~0.3 s; the driver waits for the firmware itself, so a missed
+# line must not cost more than a few seconds.
+wait $watch || echo "no WLAN firmware ready message within 5 s; trying anyway"
+fi
 modprobe qca_cld3_wcn7750 || exit 1
 for i in $(seq 1 20); do [ -e /dev/wlan ] && break; sleep 0.25; done
 printf ON > /dev/wlan
-for i in $(seq 1 40); do ip link show wlan0 >/dev/null 2>&1 && { echo "wlan0 up"; exit 0; }; sleep 0.5; done
+# The firmware calibrates the radio on every cold start: ~9 s.
+for i in $(seq 1 150); do wlan0 && { echo "wlan0 up"; exit 0; }; sleep 0.2; done
 echo "wlan0 did not appear"
 exit 1

@@ -2,13 +2,15 @@
 
 DEVICE=yupei                       # Xiaomi Pad 8 (P82)
 # The tablet's boot.img runs Google's GKI, not a Xiaomi build: HyperOS
-# OS4.0.5.0 ships "6.6.118-android15-8-gc4127a25dcf3-ab15863337", which is
-# commit c4127a25dcf3 = tag android15-6.6-2026-01_r37. Building from that exact
+# OS4.0.11.0 ships "6.6.118-android15-8-g0908354dac1b-ab16143355-4k", which is
+# commit 0908354dac1b = tag android15-6.6-2026-01_r41. Building from that exact
 # tag gives identical symbol CRCs for the prebuilt vendor modules. When the ROM
 # changes, tools/extract-stock.sh prints the new version; find its tag with
 #   git ls-remote https://android.googlesource.com/kernel/common | grep ^<sha>
+# (OS4.0.5.0 was c4127a25dcf3 = android15-6.6-2026-01_r37.)
+STOCK_ROM=OS4.0.11.0.XPZCNXM
 KERNEL_REPO=https://android.googlesource.com/kernel/common
-KERNEL_BRANCH=android15-6.6-2026-01_r37
+KERNEL_BRANCH=android15-6.6-2026-01_r41
 # Xiaomi's tree (MiCode/Xiaomi_Kernel_OpenSource yupei-w-oss, 6.6.57) is the same
 # KMI generation but older, and only matters for the vendor modules we reuse.
 KERNEL_SERIES=6.6                  # the stock ROM's vendor modules must be built for this series

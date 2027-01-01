@@ -1,16 +1,29 @@
 // yupei-bootlog: boot screen on the yupei panel.
 //
 // GKI has no VT/fbcon, so nothing else draws during boot. By default this
-// shows a splash: the Arch Linux logo with three breathing dots. Holding
+// plays the boot animation /usr/share/yupei/bootanim.yba of the root file
+// system (made by tools/bootanim/mk-yba.sh; part 0 once, then part 1 in a
+// loop) or, without one, shows the Arch Linux logo with three breathing
+// dots. Holding
 // Volume Up (any time during boot), "-v", or a splash that is still up after
 // SPLASH_TIMEOUT_S switch to the boot log: /dev/kmsg (including journald's
 // forwarded systemd messages) in the kernel's 8x16 console font at 2x.
 // Drawn on two side-by-side planes like the presenters (the panel needs one
 // plane per DSI half). Started by the initramfs once the display driver is
-// loaded; the desktop session stops it (SIGTERM) before taking over.
+// loaded.
+//
+// Hand-over to GNOME: the shell's unit runs "yupei-bootlog --handoff" first
+// (org.gnome.Shell@.service.d/yupei-bootanim.conf), which connects to the
+// abstract socket @yupei-bootlog. The animation then fades out over FADE_S,
+// releases the display and closes the connection, and the shell starts at
+// once: the logo keeps going until GNOME itself starts. SIGTERM, or a
+// gnome-shell process appearing without a hand-over, fade out the same way.
+// (Keeping the last frame on the panel for GNOME to take over, with DRM
+// master dropped, crashed the kernel when mutter took over: don't.)
 //
 // Build: gcc -O2 -static -o yupei-bootlog yupei-bootlog.c -lm
 //        (needs font8x16.h from gen-font.py and logo.h from gen-logo.py)
+#define _GNU_SOURCE   // accept4
 #include "font8x16.h"   // generated from the kernel's lib/fonts/font_8x16.c
 #include "logo.h"       // Arch Linux logo, generated from the official SVG
 #include <dirent.h>
@@ -29,6 +42,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,7 +56,7 @@
 static int drm;
 static uint32_t crtc_id, conn_id, planes[2], mode_blob;
 static struct drm_mode_modeinfo mode;
-static struct { uint32_t fb, pitch; uint8_t *map; } scan[2];
+static struct { uint32_t fb, pitch; uint8_t *map; size_t size; } scan[2];
 static int front = -1;
 
 static int kio(unsigned long req, void *arg)
@@ -153,6 +169,7 @@ static int kms_init(void)
 		if (scan[i].map == MAP_FAILED)
 			goto fail;
 		scan[i].fb = fb.fb_id;
+		scan[i].size = cd.size;
 		scan[i].pitch = cd.pitch;
 	}
 	struct drm_mode_create_blob mb = { .data = U64(&mode), .length = sizeof mode };
@@ -260,6 +277,9 @@ static void redraw(void)
 static volatile sig_atomic_t quit;
 static void on_term(int s) { quit = 1; }
 
+#define FADE_S 0.3
+static int gain = 256;   // anim_draw brightness, 0..256 (fade-out)
+
 /* ------------------------------------------------------------ splash */
 
 #define SPLASH_TIMEOUT_S 150
@@ -305,6 +325,139 @@ static void splash_frame(int idx, double t)
 			}
 		}
 	}
+}
+
+/* --------------------------------------------------------- animation */
+
+// .yba: "YBA1", u16 W, H, fps, n_intro, n_loop, 0, then per frame
+// { u32 offset, u32 size, u16 x, y, w, h }, then row-coded frames (see
+// tools/bootanim/yba-encode.c). The file is mapped, not read: the kernel
+// streams it in ahead of playback.
+struct yba_ent { uint32_t off, size; uint16_t x, y, w, h; };
+static const uint8_t *anim;
+static size_t anim_len;
+static int anim_fps, anim_n0, anim_n1, anim_ox, anim_oy;
+static const struct yba_ent *anim_ent;
+static struct { int x, y, w, h; } drawn[2];   // what each buffer holds
+
+static int anim_open(void)
+{
+	// Started by the initramfs: the root file system is at /newroot until
+	// switch_root. The mapping stays valid afterwards.
+	static const char *paths[] = { "/newroot/usr/share/yupei/bootanim.yba",
+				       "/usr/share/yupei/bootanim.yba" };
+	for (unsigned i = 0; i < sizeof paths / sizeof *paths; i++) {
+		int fd = open(paths[i], O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		off_t len = lseek(fd, 0, SEEK_END);
+		void *m = len > 32 ? mmap(0, len, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+		close(fd);
+		if (m == MAP_FAILED)
+			continue;
+		const uint8_t *a = m;
+		uint16_t hdr[6];
+		memcpy(hdr, a + 4, sizeof hdr);
+		size_t n = (size_t)hdr[3] + hdr[4];
+		if (memcmp(a, "YBA1", 4) || !hdr[2] || !n || 16 + n * sizeof(struct yba_ent) > (size_t)len ||
+		    hdr[0] > mode.hdisplay || hdr[1] > mode.vdisplay) {
+			munmap(m, len);
+			continue;
+		}
+		const struct yba_ent *e = (const void *)(a + 16);
+		for (size_t k = 0; k < n; k++)
+			if ((size_t)e[k].off + e[k].size > (size_t)len || e[k].x + e[k].w > hdr[0] ||
+			    e[k].y + e[k].h > hdr[1]) {
+				munmap(m, len);
+				return -1;
+			}
+		madvise(m, len, MADV_SEQUENTIAL);
+		madvise(m, len, MADV_WILLNEED);   // start reading it in now
+		anim = a;
+		anim_len = len;
+		anim_fps = hdr[2];
+		anim_n0 = hdr[3];
+		anim_n1 = hdr[4];
+		anim_ent = e;
+		anim_ox = (mode.hdisplay - hdr[0]) / 2;
+		anim_oy = (mode.vdisplay - hdr[1]) / 2;
+		return 0;
+	}
+	return -1;
+}
+
+static uint32_t dim(uint32_t v)
+{
+	if (gain >= 256)
+		return v;
+	return ((v >> 16 & 0xff) * gain >> 8) << 16 | ((v >> 8 & 0xff) * gain >> 8) << 8 |
+	       ((v & 0xff) * gain >> 8);
+}
+
+// Decode frame f into buffer idx, after clearing what that buffer showed.
+static void anim_draw(int idx, int f)
+{
+	uint8_t *map = scan[idx].map;
+	uint32_t pitch = scan[idx].pitch;
+	for (int y = 0; y < drawn[idx].h; y++)
+		memset(map + (size_t)(drawn[idx].y + y) * pitch + (size_t)drawn[idx].x * 4, 0,
+		       (size_t)drawn[idx].w * 4);
+	const struct yba_ent *e = &anim_ent[f];
+	const uint8_t *p = anim + e->off, *end = p + e->size;
+	int X = anim_ox + e->x, Y = anim_oy + e->y;
+	for (int y = 0; y < e->h; y++) {
+		uint32_t *px = (uint32_t *)(map + (size_t)(Y + y) * pitch) + X;
+		int x = 0;
+		while (x < e->w && p + 2 <= end) {
+			uint16_t op;
+			memcpy(&op, p, 2);
+			p += 2;
+			int n = op & 0x3fff, type = op >> 14;
+			if (n > e->w - x)
+				n = e->w - x;
+			if (type == 1 && p + 4 <= end) {
+				uint32_t v;
+				memcpy(&v, p, 4);
+				p += 4;
+				v = dim(v);
+				for (int k = 0; k < n; k++)
+					px[x + k] = v;
+			} else if (type == 2 && p + n <= end) {
+				for (int k = 0; k < n; k++)
+					px[x + k] = (p[k] * gain >> 8) * 0x010101u;
+				p += n;
+			} else if (type == 0 && p + (size_t)n * 4 <= end) {
+				if (gain >= 256) {
+					memcpy(px + x, p, (size_t)n * 4);
+				} else {
+					for (int k = 0; k < n; k++) {
+						uint32_t v;
+						memcpy(&v, p + 4 * k, 4);
+						px[x + k] = dim(v);
+					}
+				}
+				p += (size_t)n * 4;
+			} else {
+				return;   // corrupt: stop drawing this frame
+			}
+			x += n;
+		}
+	}
+	drawn[idx].x = X;
+	drawn[idx].y = Y;
+	drawn[idx].w = e->w;
+	drawn[idx].h = e->h;
+}
+
+// Frame to show t seconds after start: part 0 once, then part 1 looping.
+static int anim_frame(double t)
+{
+	int f = (int)(t * anim_fps);
+	if (f < anim_n0)
+		return f;
+	if (!anim_n1)
+		return anim_n0 - 1;
+	return anim_n0 + (f - anim_n0) % anim_n1;
 }
 
 /* ------------------------------------------------------------ Volume Up */
@@ -380,6 +533,79 @@ static int volup(void)
 	return hit;
 }
 
+/* ------------------------------------------------------------ hand-over */
+
+static const char sock_name[] = "yupei-bootlog";
+
+static int sock_addr(struct sockaddr_un *sa)
+{
+	memset(sa, 0, sizeof *sa);
+	sa->sun_family = AF_UNIX;
+	memcpy(sa->sun_path + 1, sock_name, sizeof sock_name - 1);   // abstract
+	return sizeof(sa_family_t) + sizeof sock_name;
+}
+
+// "yupei-bootlog --handoff": ask a running instance to fade out and release
+// the display; return once it has (or at once if none runs).
+static int handoff(void)
+{
+	struct sockaddr_un sa;
+	int len = sock_addr(&sa);
+	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (s < 0 || connect(s, (void *)&sa, len) < 0)
+		return 0;
+	struct pollfd p = { .fd = s, .events = POLLIN };
+	char c;
+	while (poll(&p, 1, 3000) > 0 && read(s, &c, 1) > 0)
+		;
+	return 0;
+}
+
+static int listen_sock(void)
+{
+	struct sockaddr_un sa;
+	int len = sock_addr(&sa);
+	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (s >= 0 && (bind(s, (void *)&sa, len) < 0 || listen(s, 4) < 0)) {
+		close(s);
+		s = -1;
+	}
+	return s;
+}
+
+// Is GNOME Shell running? (Fallback when no hand-over request came.)
+static int shell_running(void)
+{
+	if (procfd < 0)
+		return 0;
+	int d = openat(procfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	DIR *dir = d < 0 ? NULL : fdopendir(d);
+	if (!dir) {
+		if (d >= 0)
+			close(d);
+		return 0;
+	}
+	struct dirent *e;
+	int found = 0;
+	while (!found && (e = readdir(dir))) {
+		if (e->d_name[0] < '1' || e->d_name[0] > '9')
+			continue;
+		char path[300], comm[32];
+		snprintf(path, sizeof path, "%s/comm", e->d_name);
+		int f = openat(procfd, path, O_RDONLY | O_CLOEXEC);
+		if (f < 0)
+			continue;
+		int n = read(f, comm, sizeof comm - 1);
+		close(f);
+		if (n > 0) {
+			comm[n] = 0;
+			found = !strcmp(comm, "gnome-shell\n");
+		}
+	}
+	closedir(dir);
+	return found;
+}
+
 static double mono(void)
 {
 	struct timespec t;
@@ -389,7 +615,14 @@ static double mono(void)
 
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "--handoff"))
+		return handoff();
 	int verbose = argc > 1 && !strcmp(argv[1], "-v");
+	int ls = listen_sock();
+	if (ls < 0)
+		return 0;   // another instance already shows the boot screen
+	int clients[8], nclients = 0;
+	double fade_t0 = -1, last_shell = 0;
 	signal(SIGTERM, on_term);
 	signal(SIGINT, on_term);
 	// The display driver may still be probing when we are started.
@@ -404,11 +637,50 @@ int main(int argc, char **argv)
 	struct timespec last = {0};
 	int dirty = 1, splash = !verbose;
 	double t0 = mono(), last_scan = -10;
-	if (splash) {
+	int anim_last = -1;
+	if (splash && anim_open() == 0) {
+		for (int i = 0; i < 2; i++)
+			memset(scan[i].map, 0, (size_t)scan[i].pitch * mode.vdisplay);
+	} else if (splash) {
 		splash_base(0);
 		splash_base(1);
 	}
-	while (!quit) {
+	for (;;) {
+		double tq = mono();
+		int c;
+		while ((c = accept4(ls, NULL, NULL, SOCK_CLOEXEC)) >= 0) {
+			if (nclients < 8)
+				clients[nclients++] = c;
+			else
+				close(c);
+		}
+		if (fade_t0 < 0 && (nclients || quit))
+			fade_t0 = tq;
+		if (fade_t0 < 0 && tq - last_shell > 0.2) {
+			last_shell = tq;
+			if (shell_running())
+				fade_t0 = tq;
+		}
+		if (fade_t0 >= 0) {
+			// Only the animation fades; the text log and logo just go.
+			double k = (tq - fade_t0) / FADE_S;
+			if (!(splash && anim) || k >= 1) {
+				if (splash && anim) {
+					gain = 0;
+					int back = front < 0 ? 0 : front ^ 1;
+					anim_draw(back, anim_last < 0 ? 0 : anim_last);
+					kms_show(back);
+				}
+				break;
+			}
+			double e = 1 - k;
+			gain = (int)(256 * e * e);   // ease out
+			int back = front < 0 ? 0 : front ^ 1;
+			anim_last = anim_frame(tq - t0);
+			anim_draw(back, anim_last);
+			kms_show(back);   // waits for the flip: paces the fade
+			continue;
+		}
 		ssize_t n;
 		while ((n = read(kmsg, rec, sizeof rec - 1)) > 0) {
 			rec[n] = 0;
@@ -444,6 +716,17 @@ int main(int argc, char **argv)
 				continue;
 			}
 			int back = front < 0 ? 0 : front ^ 1;
+			if (anim) {
+				int f = anim_frame(t - t0);
+				if (f == anim_last) {
+					usleep(2000);
+					continue;
+				}
+				anim_draw(back, f);
+				anim_last = f;
+				kms_show(back);   // waits for the flip
+				continue;
+			}
 			splash_frame(back, t - t0);
 			kms_show(back);   // waits for the flip: paces the animation
 			usleep(20000);
@@ -457,8 +740,17 @@ int main(int argc, char **argv)
 			last = now;
 			dirty = 0;
 		}
-		struct pollfd p = { .fd = kmsg, .events = POLLIN };
-		poll(&p, 1, 100);
+		struct pollfd p[2] = { { .fd = kmsg, .events = POLLIN }, { .fd = ls, .events = POLLIN } };
+		poll(p, 2, 50);
 	}
+	// Release the display first (the DRM file, and with it DRM master, is
+	// only released once the buffer mappings are gone too), then let the
+	// waiting shell go on.
+	for (int i = 0; i < 2; i++)
+		if (scan[i].map)
+			munmap(scan[i].map, scan[i].size);
+	close(drm);
+	for (int i = 0; i < nclients; i++)
+		close(clients[i]);
 	return 0;
 }

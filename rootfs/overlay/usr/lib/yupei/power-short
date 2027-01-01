@@ -3,7 +3,13 @@
 # the press. Panel was on -> lock and switch it off; was off -> the press
 # already woke it (mutter wakes on any key), make sure it stays on.
 . /usr/lib/yupei/screen-power
+# Cover closed (not docked): the key is pressed through the cover, ignore it.
+if [ -e /run/yupei/lid-closed ]; then
+    # closed since the start and never seen moving: don't trust the sensor
+    [ -e /run/yupei/lid-boot ] && exec /usr/lib/yupei/cover open
+    exit 0
+fi
 case $1 in
-    off) panel_power on ;;
+    off) rm -f /run/yupei/rtc-wake; panel_power on ;;
     *)   lock_and_blank ;;
 esac

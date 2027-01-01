@@ -4,6 +4,16 @@ Name=usb0
 [Network]
 Address=172.16.42.1/24
 DHCPServer=yes
+# Keep the address and its route while no cable is in: 172.16.42.0/24 must
+# never be routed over Wi-Fi (see sshd_config.d/10-yupei.conf).
+ConfigureWithoutCarrier=yes
+IgnoreCarrierLoss=yes
+
+[Route]
+# Fallback when usb0 is gone altogether: unreachable, not the default route.
+Type=blackhole
+Destination=172.16.42.0/24
+Metric=4096
 
 [DHCPServer]
 PoolOffset=2

@@ -6,7 +6,11 @@ After=systemd-modules-load.service
 ExecStart=/usr/local/bin/yupei-touchd
 Restart=always
 RestartSec=1
-Nice=-10
+# Real-time: frames are 8 ms apart; waking late from deep CPU idle on a
+# busy little core delivered touches in bursts (jerky kinetic scrolling).
+# The daemon needs ~0.2 ms per frame, so it cannot starve anything.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=40
 
 [Install]
 WantedBy=multi-user.target

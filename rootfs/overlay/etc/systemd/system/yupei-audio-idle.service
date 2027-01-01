@@ -1,0 +1,14 @@
+[Unit]
+Description=Close silent speaker streams before sleeping
+# Not in the system-sleep hook: systemd has frozen the user sessions by then,
+# PipeWire with them. An open stream keeps the chip out of deep sleep.
+DefaultDependencies=no
+Before=sleep.target systemd-suspend.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yupei/audio-idle close
+TimeoutStartSec=8
+
+[Install]
+WantedBy=sleep.target

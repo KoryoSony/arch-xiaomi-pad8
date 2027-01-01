@@ -1,0 +1,84 @@
+native: ask msm_drm only for the bandwidth and clock the mode needs
+
+Without these CRTC properties the downstream driver votes the maximum:
+DDR stays at 4237 MHz for as long as the panel is on (now 609 MHz at rest,
+2.59 W to 2.37 W on the login screen).
+
+--- a/src/backends/native/meta-kms-impl-device-atomic.c
++++ b/src/backends/native/meta-kms-impl-device-atomic.c
+@@ -387,6 +387,66 @@
+   return TRUE;
+ }
+ 
++/* The downstream msm_drm driver takes the bus bandwidth and clock that a CRTC
++ * needs from CRTC properties. A compositor that sets none gets the maximum
++ * for as long as the display is on. Ask for what the mode needs instead. The
++ * pixel rate is the same at every refresh rate of a panel that varies only its
++ * front porch, so switching the rate changes none of these.
++ */
++static void
++add_msm_crtc_requirements (MetaKmsImplDevice     *impl_device,
++                           MetaKmsCrtc           *crtc,
++                           MetaKmsMode           *mode,
++                           drmModeAtomicReq      *req)
++{
++  const drmModeModeInfo *drm_mode = meta_kms_mode_get_drm_mode (mode);
++  uint32_t crtc_id = meta_kms_crtc_get_id (crtc);
++  int fd = meta_kms_impl_device_get_fd (impl_device);
++  drmModeObjectProperties *props;
++  uint64_t bandwidth, clock;
++  int n_mixers;
++  uint32_t i;
++
++  if (!drm_mode->htotal)
++    return;
++
++  props = drmModeObjectGetProperties (fd, crtc_id, DRM_MODE_OBJECT_CRTC);
++  if (!props)
++    return;
++
++  n_mixers = drm_mode->hdisplay > 2560 ? 2 : 1;
++  bandwidth = (uint64_t) drm_mode->clock * 1000 * 4 *
++              drm_mode->hdisplay / drm_mode->htotal;
++  clock = CLAMP ((uint64_t) drm_mode->clock * 1000 / n_mixers * 115 / 100,
++                 G_GUINT64_CONSTANT (200000000),
++                 G_GUINT64_CONSTANT (660000000));
++
++  for (i = 0; i < props->count_props; i++)
++    {
++      drmModePropertyPtr prop = drmModeGetProperty (fd, props->props[i]);
++
++      if (!prop)
++        continue;
++
++      if (g_str_equal (prop->name, "core_clk"))
++        drmModeAtomicAddProperty (req, crtc_id, prop->prop_id, clock);
++      else if (g_str_equal (prop->name, "core_ab") ||
++               g_str_equal (prop->name, "llcc_ab") ||
++               g_str_equal (prop->name, "dram_ab"))
++        drmModeAtomicAddProperty (req, crtc_id, prop->prop_id,
++                                  bandwidth * 5 / 4);
++      else if (g_str_equal (prop->name, "core_ib") ||
++               g_str_equal (prop->name, "llcc_ib") ||
++               g_str_equal (prop->name, "dram_ib"))
++        drmModeAtomicAddProperty (req, crtc_id, prop->prop_id,
++                                  bandwidth * 2);
++
++      drmModeFreeProperty (prop);
++    }
++
++  drmModeFreeObjectProperties (props);
++}
++
+ static gboolean
+ process_mode_set (MetaKmsImplDevice  *impl_device,
+                   MetaKmsUpdate      *update,
+@@ -432,6 +492,8 @@
+                               error))
+         return FALSE;
+ 
++      add_msm_crtc_requirements (impl_device, crtc, mode, req);
++
+       for (l = mode_set->connectors; l; l = l->next)
+         {
+           MetaKmsConnector *connector = l->data;

@@ -1,0 +1,7 @@
+# Pen taps outside drawing apps are sent as touches on yupei-thp-touch
+# (yupei-touchd, which also drops the writing hand itself). libinput mutes the
+# touchscreen paired with a pen while the pen is near, and pairs with the first
+# one it finds: after a login that is yupei-thp-touch (event15 sorts before
+# event5), and the taps are lost. Same group as the panel driver's own, unused
+# touchscreen: libinput then prefers that one.
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="yupei-focus-pen", ENV{LIBINPUT_DEVICE_GROUP}="1c/0/0:input/ts"

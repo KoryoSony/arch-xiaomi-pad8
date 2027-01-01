@@ -6,7 +6,8 @@ Before=upower.service
 # Exists before upower.service bind-mounts it.
 ExecStartPre=/bin/sh -c 'mkdir -p /run/yupei/battery && echo 0 > /run/yupei/battery/current_now'
 ExecStart=/usr/lib/yupei/battery-guard
-Restart=always
+Restart=on-failure
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

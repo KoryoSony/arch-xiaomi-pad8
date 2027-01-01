@@ -1,4 +1,3 @@
-# Flashlight: both diodes' torch currents and the switch that drives them
-# (led:switch_2), writable for the GNOME quick settings toggle
-# (/usr/share/gnome-shell/extensions/xiaomi-pad8@yupei) and the flashlight command.
-SUBSYSTEM=="leds", KERNEL=="led:torch_0|led:torch_1|led:switch_2", RUN+="/bin/chmod 0666 /sys%p/brightness"
+# Flashlight: both diodes' torch currents and the switch that drives them (led:switch_2), writable for the desktop's Flashlight tile,
+# the Camera app and the flashlight command. Red, green, blue: the light next to the camera, white while a camera is in use.
+SUBSYSTEM=="leds", KERNEL=="led:torch_0|led:torch_1|led:switch_2|red|green|blue", RUN+="/bin/chmod 0666 /sys%p/brightness"

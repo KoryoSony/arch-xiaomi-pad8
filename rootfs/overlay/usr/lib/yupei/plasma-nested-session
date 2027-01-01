@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+export XDG_RUNTIME_DIR=/run/yupei-desktop
+export XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=KDE XDG_CURRENT_DESKTOP=KDE XDG_SEAT=seat0
+export LD_LIBRARY_PATH=/opt/mesa-yupei/lib
+export VK_ICD_FILENAMES=/opt/mesa-yupei/share/vulkan/icd.d/freedreno_icd.aarch64.json
+export __EGL_VENDOR_LIBRARY_FILENAMES=/opt/mesa-yupei/share/glvnd/egl_vendor.d/50_mesa.json
+export GBM_BACKENDS_PATH=/opt/mesa-yupei/lib/gbm
+export LIBGL_DRIVERS_PATH=/opt/mesa-yupei/lib/dri
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+export KWIN_COMPOSE=O2 KWIN_NO_TIMER_QUERY=1
+export SEATD_VTBOUND=0 LIBSEAT_BACKEND=seatd
+export WLR_BACKENDS=headless,libinput WLR_RENDERER=gles2 WLR_HEADLESS_OUTPUTS=1
+
+sway -c /etc/sway/yupei-plasma.conf > "$HOME/yupei-sway.log" 2>&1 &
+sway_pid=$!
+for i in $(seq 1 100); do
+    for display in wayland-0 wayland-1 wayland-2; do
+        if [ -S "$XDG_RUNTIME_DIR/$display" ]; then
+            export WAYLAND_DISPLAY="$display"
+            break 2
+        fi
+    done
+    sleep 0.1
+done
+[ -n "${WAYLAND_DISPLAY:-}" ] || { tail -60 "$HOME/yupei-sway.log"; exit 1; }
+
+yupei-present > "$HOME/yupei-present.log" 2>&1 &
+present_pid=$!
+trap 'kill "$present_pid" "$sway_pid" 2>/dev/null || true' EXIT
+
+dbus-run-session /usr/bin/startplasma-wayland

@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart into HyperOS
+ConditionKernelCommandLine=|yupei.dualboot
+ConditionPathExists=|/dev/.yupei-initramfs/dualboot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yupei/reboot-android

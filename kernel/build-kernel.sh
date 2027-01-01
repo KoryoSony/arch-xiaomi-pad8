@@ -42,8 +42,8 @@ for p in "$TOP"/kernel/patches/*.patch; do
 done
 
 # Toolchain: Google's pinned clang on x86_64 hosts. Elsewhere there is no
-# prebuilt, so use the distro's clang 18 (LLVM_DIR, set by the arm64 image),
-# the same major version r510928 is based on.
+# prebuilt, so use the distro's clang 20 (LLVM_DIR, set by the arm64 image);
+# r510928 is clang 18, no longer packaged. CRCs do not depend on the compiler.
 if [ "$(uname -m)" = x86_64 ] && [ "${USE_SYSTEM_CLANG:-0}" != 1 ]; then
     TC=$WORK/clang-$CLANG_VERSION
     if [ ! -x "$TC/bin/clang" ]; then
@@ -55,14 +55,38 @@ elif [ -n "${LLVM_DIR:-}" ]; then
     export PATH=$LLVM_DIR:$PATH
 fi
 echo "using $(command -v clang): $(clang --version | head -1)"
+# KMI: the stock GKI was built with clang 18, which lacks __counted_by, so
+# the attribute was never part of the structs genksyms hashes. A newer clang
+# turns it on (CONFIG_CC_HAS_COUNTED_BY) and changes the CRCs of every symbol
+# whose types use it (e.g. struct icc_path: icc_set_bw, of_icc_get...), and
+# the stock modules would not load. Keep it off, as with the stock compiler;
+# it only adds bounds checking.
+CT=$SRC/include/linux/compiler_types.h
+if grep -q '^#ifdef CONFIG_CC_HAS_COUNTED_BY$' "$CT"; then
+    sed -i 's|^#ifdef CONFIG_CC_HAS_COUNTED_BY$|#if 0 /* yupei: off as with the stock clang 18 build (KMI CRCs) */|' "$CT"
+fi
+grep -q 'yupei: off as with the stock clang 18' "$CT" || { echo "could not disable __counted_by in $CT" >&2; exit 1; }
 
-# Host-only flag: glibc >= 2.42 makes strchr() const-correct, which libbpf
-# (built for resolve_btfids) turns into an error. Kernel objects are unaffected.
-MAKE=(make -C "$SRC" O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)"
-      HOSTCFLAGS="-Wno-error=incompatible-pointer-types-discards-qualifiers")
+# OpenSSL 4 removed the ENGINE API that this tree's certs/extract-cert and
+# scripts/sign-file use; build them against the OpenSSL 3 compat package.
+if [ -d /usr/lib/openssl-3/pkgconfig ]; then
+    export PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+fi
+
+# Host-only flags: glibc >= 2.42 makes strchr() const-correct, which libbpf
+# (built for resolve_btfids) turns into an error; Linux >= 6.x uapi headers
+# from the distro use __u128 in asm/sigcontext.h, which the 6.6 tree's own
+# tools/include/linux/types.h does not define. Kernel objects are unaffected.
+MAKE=(make -C "$SRC" O="$KOUT" ARCH=arm64 LOCALVERSION= LLVM=1 LLVM_IAS=1 -j"$(nproc)"
+      HOSTCFLAGS="-Wno-error=incompatible-pointer-types-discards-qualifiers -D__u128=__uint128_t -D__s128=__int128_t")
 
 "${MAKE[@]}" gki_defconfig
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$KOUT" "$KOUT/.config" "$TOP/kernel/yupei-linux.fragment"
+# Some Xiaomi downstream trees carry WALT in the kernel source while the
+# matching GKI tag leaves it in vendor modules. Enable it only when present.
+if grep -Rqs '^config SCHED_WALT$' "$SRC/kernel/sched"; then
+    "$SRC/scripts/config" --file "$KOUT/.config" --module SCHED_WALT
+fi
 "${MAKE[@]}" olddefconfig
 
 # merge_config silently drops options whose dependencies are unmet; fail instead.
@@ -70,6 +94,11 @@ while IFS= read -r line; do
     case $line in CONFIG_*=*) ;; *) continue ;; esac
     grep -qxF "$line" "$KOUT/.config" || { echo "fragment option not applied: $line" >&2; exit 1; }
 done < "$TOP/kernel/yupei-linux.fragment"
+if grep -Rqs '^config SCHED_WALT$' "$SRC/kernel/sched"; then
+    grep -qE '^CONFIG_SCHED_WALT=(y|m)$' "$KOUT/.config" || {
+        echo 'downstream WALT was not enabled' >&2; exit 1;
+    }
+fi
 
 # Escape hatch if a newer compiler warns where clang 18 did not; warnings do
 # not affect the KMI, which check-kmi.py verifies regardless.
@@ -90,4 +119,7 @@ cp "$KOUT/arch/arm64/boot/Image" "$OUT/Image"
 cp "$KOUT/Module.symvers" "$OUT/Module.symvers"
 cp "$KOUT/.config" "$OUT/kernel.config"
 echo "$KVER" > "$OUT/kernel.release"
+# LOW_DISK=1: drop the object tree (~4 GB); everything later steps need was
+# copied out above (a rebuild then starts from scratch).
+[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$KOUT"
 echo "kernel $KVER built: $OUT/Image"

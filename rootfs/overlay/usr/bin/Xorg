@@ -1,0 +1,12 @@
+#!/bin/sh
+#
+# Xiaomi Pad 8: run the X server directly (not the setuid Xorg.wrap: glibc
+# drops LD_PRELOAD for setuid programs, and root rights are not needed: logind
+# hands the session the DRM device), with the msm_drm connector-property fix
+# for the modesetting driver preloaded (tools/yupei-xorg-propfix.c), else Xorg
+# segfaults in xf86RandR12Init.
+# Kept across xorg-server updates by NoUpgrade in /etc/pacman.conf.
+
+[ -e /usr/lib/yupei/xorg-propfix.so ] &&
+	export LD_PRELOAD="/usr/lib/yupei/xorg-propfix.so${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /usr/lib/Xorg "$@"

@@ -3,7 +3,7 @@
 # Erases userdata (all Android data). Undo with ./restore-android.sh.
 #
 #   ./flash.sh          flash boot, init_boot, vbmeta (verification off), userdata
-#   ./flash.sh --test   RAM-boot only (fastboot boot), nothing is written
+#   ./flash.sh --test   RAM-boot kernel only; this bootloader ignores its ramdisk
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
 
@@ -17,7 +17,8 @@ slot=$(var current-slot)
 
 if [ "${1:-}" = --test ]; then
     [ -f "$OUT/boot-test.img" ] || { echo "missing $OUT/boot-test.img" >&2; exit 1; }
-    echo "RAM-booting; if it comes up, connect USB and 'telnet 172.16.42.1'."
+    echo "RAM-booting the kernel only. This bootloader ignores the test image's ramdisk."
+    echo "The USB debug shell is available only if Arch init_boot is already flashed with yupei.debug."
     fb boot "$OUT/boot-test.img"
     exit 0
 fi

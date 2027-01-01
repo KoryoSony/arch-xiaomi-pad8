@@ -1,0 +1,11 @@
+# Panel-sized JPEG copies of GNOME's JPEG-XL wallpapers (/usr/lib/yupei/fast-wallpapers).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = gnome-backgrounds
+
+[Action]
+Description = Making fast-loading wallpaper copies for the Xiaomi Pad 8...
+When = PostTransaction
+Exec = /usr/lib/yupei/fast-wallpapers

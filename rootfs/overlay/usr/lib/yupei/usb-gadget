@@ -28,12 +28,13 @@ done
 
 if [ ! -d $g ]; then
     mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/ncm.usb0
-    echo 0x18D1 > $g/idVendor
-    echo 0xD001 > $g/idProduct
+    echo 0x1D6B > $g/idVendor   # Linux Foundation (not Google's VID)
+    echo 0x0104 > $g/idProduct   # multifunction composite gadget
     echo "Arch Linux ARM" > $g/strings/0x409/manufacturer
     echo "Xiaomi Pad 8" > $g/strings/0x409/product
     cat /etc/machine-id 2>/dev/null | cut -c1-16 > $g/strings/0x409/serialnumber
     echo "NCM" > $g/configs/c.1/strings/0x409/configuration
+    echo 500 > $g/configs/c.1/MaxPower   # mA we may take from a computer's port
     ln -s $g/functions/ncm.usb0 $g/configs/c.1/
 fi
 echo "$udc" > $g/UDC

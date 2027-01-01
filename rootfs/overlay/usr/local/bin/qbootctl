@@ -1,0 +1,14 @@
+#!/bin/sh
+# Guarded qbootctl (the real one is /usr/lib/yupei/qbootctl.real).
+# Only queries and -m (mark the running slot successful) are allowed here.
+# Switching or invalidating slots from Linux ("qbootctl -s b") once left the
+# boot LUN in a state where the tablet no longer started; change slots from
+# fastboot instead: fastboot set_active a|b
+for a in "$@"; do
+    case $a in
+        -s*|-u*|--set*|--mark-unbootable*)
+            echo "qbootctl: '$a' is disabled on this tablet; use 'fastboot set_active' from a computer" >&2
+            exit 1 ;;
+    esac
+done
+exec /usr/lib/yupei/qbootctl.real "$@"

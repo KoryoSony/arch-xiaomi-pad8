@@ -1,0 +1,49 @@
+#!/bin/sh
+# Xiaomi fast charging. MCA allows the high-power modes only once
+# /sys/class/qcom-battery/pd_verifed is 1; on HyperOS, batterysecret sets it
+# after authenticating the adapter. Set it here for
+#  - adapters whose USB PD identity carries Xiaomi's vendor ID (0x2717);
+#  - any adapter advertising PPS up to at least 9 V and 3 A. MCA then asks for
+#    voltage/current within the range the adapter advertises, and still applies
+#    the battery's own current, voltage and temperature tables.
+# Others keep the standard rates. Run by udev (70-yupei-charger.rules).
+V=${V:-/sys/class/qcom-battery/pd_verifed}
+T=${T:-/sys/class/typec}
+# Writing here sets the same flag and also makes MCA re-read the adapter type
+# (PPS -> verified), which starts fast charging on an adapter already plugged in.
+A=${A:-/sys/class/xm_power/typec/strategy_pd_auth}
+[ -w "$V" ] || exit 0
+
+enable() {
+    [ "$(cat "$V")" = 1 ] || {
+        if [ -w "$A/verified" ]; then
+            echo 1 > "$A/verified"
+            echo 0 > "$A/verify_process"     # "verification finished" event
+        else
+            echo 1 > "$V"
+        fi
+        echo "charger-auth: $1, fast charging enabled"
+    }
+    exit 0
+}
+
+partner=
+for p in "$T"/port*-partner; do
+    [ -e "$p" ] || continue
+    partner=1
+    if [ -r "$p/identity/id_header" ]; then
+        h=$(cat "$p/identity/id_header" 2>/dev/null)
+        case $h in 0x*|0X*) ;; *) h=0x${h:-0} ;; esac
+        [ $(( h & 0xffff )) -ne $((0x2717)) ] || enable "Xiaomi adapter"
+    fi
+    for s in "$p"/usb_power_delivery/source-capabilities/*:programmable_supply; do
+        [ -r "$s/maximum_voltage" ] || continue
+        mv=$(cat "$s/maximum_voltage" 2>/dev/null); mv=${mv%mV}
+        ma=$(cat "$s/maximum_current" 2>/dev/null); ma=${ma%mA}
+        [ "${mv:-0}" -ge 9000 ] && [ "${ma:-0}" -ge 3000 ] && enable "PPS adapter ${mv} mV ${ma} mA"
+    done
+done
+# Reset only when unplugged: the capability list can vanish for a moment while
+# PD renegotiates, and clearing the flag then would stop fast charging.
+[ -n "$partner" ] || [ "$(cat "$V")" = 0 ] || echo 0 > "$V"
+exit 0

@@ -15,7 +15,6 @@
 完整的桌面 Linux：GPU 加速的 GNOME、声音、Wi-Fi、蓝牙、触摸、传感器，
 运行在小米 2025 年的平板上，基于小米官方的 GKI 内核。
 
-![status](https://img.shields.io/badge/状态-ALPHA%20测试版-orange)
 ![kernel](https://img.shields.io/badge/内核-6.6.118%20GKI-blue)
 ![desktop](https://img.shields.io/badge/桌面-GNOME%2051-4a86cf)
 ![gpu](https://img.shields.io/badge/GPU-Turnip%20%2B%20Zink-green)
@@ -23,8 +22,7 @@
 </div>
 
 > [!WARNING]
-> **这是 Alpha 测试版。** 安装后会清除安卓系统，体验不如澎湃 OS 流畅，
-> 也一定会有 bug。你需要已解锁的 Bootloader，以及对应版本的官方线刷包才能刷回去。
+> **安装会清除安卓系统。** 你需要已解锁的 Bootloader，以及对应版本的官方线刷包才能刷回去。
 > 请先把下面的安装说明全部读完。
 
 ---
@@ -53,9 +51,11 @@
 | ✅ | **USB-C** | 主机和设备模式，USB 网络（SSH） |
 | ✅ | **电源管理** | 高通自己的 CPU/总线调优：熄屏约 40 mA |
 | ⚠️ | **外接显示器** | USB-C DisplayPort 应该能用，但还没测试；无线投屏暂不支持 |
-| ❌ | **摄像头** | 需要高通的闭源相机栈，在 Linux 上不现实 |
-| ❌ | **手写笔、键盘保护套** | 还没做 |
-| ❌ | **休眠** | 用熄屏省电状态代替（约 40 mA） |
+| ❌ | **摄像头** | 驱动已能响应，但本仓库还没有可用的相机程序 |
+| ✅ | **焦点触控笔** | 位置、压感、倾斜、悬停、充电、隔空鼠标 |
+| ✅ | **键盘保护套** | 小米键盘的打字和快捷键可用 |
+| ✅ | **睡眠** | 熄屏 60 秒后、合上保护套 10 秒后进入 s2idle；播放音乐或连着电脑时除外 |
+| ✅ | **温控** | 机身 41 °C 起逐级限制 CPU/GPU 和充电电流 |
 | ❌ | **红外遥控** | 还没开始 |
 
 ## 安装（简单版）
@@ -69,8 +69,8 @@
 1. **解锁平板的 Bootloader**，用小米官方的 *小米解锁工具 (Mi Unlock)*。
    第一次解锁需要等几天。已经解锁过就跳过这一步。
 2. **检查澎湃 OS 版本。** 在平板上打开 **设置 → 我的设备 / 关于平板**，
-   必须是 **OS4.0.5.0.XPZCNXM**。如果不是，先用小米平板 8
-   （`yupei`，国行，OS4.0.5.0）的*线刷包*和里面的 `flash_all` 脚本刷到这个版本。
+   v0.1.0 镜像必须是 **OS4.0.5.0.XPZCNXM**（自己编译的镜像：OS4.0.11.0.XPZCNXM）。如果不是，先用小米平板 8
+   （`yupei`，国行）的*线刷包*和里面的 `flash_all` 脚本刷到这个版本。
 3. 你需要一台**电脑**（Windows、Mac 或 Linux）和一根 **USB-C 数据线**。
 
 ### 安装
@@ -123,10 +123,9 @@ fastboot reboot
 
 ## 小技巧
 
-- **Firefox 看视频：** Firefox 默认用 CPU 播放视频。想用硬件解码（省很多电），
-  打开终端输入 `firefox-hw-video on`，然后重启 Firefox（`firefox-hw-video off`
-  可以关掉）。这会关闭 Firefox 视频进程的沙盒，安全性稍低一点。
-  看 YouTube 的话再装一个 *h264ify* 扩展。
+- **Firefox 视频：** H.264 和 HEVC 使用硬件解码，沙盒保持开启。VP9 和 AV1 由 CPU
+  解码，因此 Firefox 会让网站优先提供 H.264；YouTube 最高为 1080p60。需要 1440p/4K
+  时，在 `about:config` 中打开 `media.mediasource.vp9.enabled`（更耗电）。
 - **省电：** 屏幕背光最耗电；用 60 Hz 代替 120/144 Hz 能省约 180 mA。
   不用的时候按一下电源键锁屏。
 - **旋转锁定、手电筒、自动亮度、温度：** 在 GNOME 的快捷设置里（从右上角向下滑）。
@@ -142,7 +141,7 @@ fastboot reboot
 ./docker/build-image.sh
 docker run --rm -it --privileged --platform linux/arm64 \
     -v "$PWD:/port" -v yupei-work:/port/work yupei-build-arm64 \
-    ./build.sh all /port/yupei_images_OS4.0.5.0.XPZCNXM.tgz
+    ./build.sh all /port/yupei_images_OS4.0.11.0.XPZCNXM.tgz
 ```
 
 详细的移植笔记（30 多个设备相关的坑以及解决方法，英文）在

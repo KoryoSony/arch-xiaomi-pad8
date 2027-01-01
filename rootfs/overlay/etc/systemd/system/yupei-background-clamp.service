@@ -1,0 +1,11 @@
+[Unit]
+Description=Cap utilization of low-priority Pad 8 services
+Requires=background.slice
+After=background.slice
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yupei/background-clamp
+
+[Install]
+WantedBy=multi-user.target

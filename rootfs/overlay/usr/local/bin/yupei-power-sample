@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Measure battery draw while reproducing an active workload."""
+
+import argparse
+import pathlib
+import statistics
+import time
+
+BAT = pathlib.Path("/sys/class/power_supply/battery")
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def number(path):
+    value = read(path)
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sample Xiaomi Pad 8 battery draw")
+    parser.add_argument("seconds", type=int, nargs="?", default=20)
+    args = parser.parse_args()
+    if not 1 <= args.seconds <= 300:
+        parser.error("seconds must be between 1 and 300")
+    if read(BAT / "status") != "Discharging":
+        parser.error("unplug the charger before measuring battery draw")
+
+    currents = []
+    powers = []
+    print(f"Sampling for {args.seconds} seconds; use the tablet normally now…", flush=True)
+    for _ in range(args.seconds):
+        current = number(BAT / "current_now")
+        voltage = number(BAT / "voltage_now")
+        if current is not None:
+            currents.append(abs(current) / 1000)  # µA -> mA
+            if voltage is not None:
+                powers.append(abs(current) * voltage / 1e12)  # µA × µV -> W
+        time.sleep(1)
+    if not currents:
+        parser.error("battery current_now is unavailable")
+
+    print(f"Battery current: median {statistics.median(currents):.0f} mA, "
+          f"mean {statistics.mean(currents):.0f} mA ({len(currents)} samples)")
+    if powers:
+        print(f"Battery power: median {statistics.median(powers):.2f} W")
+    for path in sorted(pathlib.Path("/sys/class/backlight").glob("*/brightness")):
+        level = number(path)
+        maximum = number(path.parent / "max_brightness")
+        if level is not None and maximum:
+            print(f"Backlight {path.parent.name}: {level}/{maximum} raw")
+    gpu = pathlib.Path("/sys/class/kgsl/kgsl-3d0")
+    print(f"GPU floor: {read(gpu / 'min_pwrlevel') or 'unavailable'}; "
+          f"current clock: {read(gpu / 'gpuclk') or 'unavailable'} Hz")
+    for policy in sorted(pathlib.Path("/sys/devices/system/cpu/cpufreq").glob("policy*")):
+        print(f"{policy.name}: {read(policy / 'scaling_governor') or 'unavailable'}")
+
+
+if __name__ == "__main__":
+    main()

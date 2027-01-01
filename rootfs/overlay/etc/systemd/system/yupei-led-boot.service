@@ -1,6 +1,6 @@
 [Unit]
 Description=Status LED: boot finished (white fades to green, then off)
-After=graphical.target multi-user.target gdm.service
+After=graphical.target multi-user.target display-manager.service
 
 [Service]
 Type=oneshot

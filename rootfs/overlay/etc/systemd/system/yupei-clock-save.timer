@@ -1,0 +1,9 @@
+[Unit]
+Description=Save the wall clock's offset to the RTC (after time sync, then hourly)
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

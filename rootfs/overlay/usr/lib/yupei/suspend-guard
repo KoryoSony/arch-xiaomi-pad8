@@ -1,0 +1,29 @@
+#!/bin/sh
+# Boot-time safety net for suspend. system-sleep/yupei writes
+# /var/lib/yupei/suspend-pending before every suspend and removes it on
+# resume. If it is still there at boot, the last suspend never came back (the
+# tablet had to be forced off): disable suspend from now on, so the tablet
+# falls back to the screen-off idle state instead of hanging again.
+# Only after two in a row with no good wake-up between them (the hook removes
+# $STRIKE on resume): a battery that ran flat asleep or one forced power-off
+# looks the same, and a tablet that never sleeps again is empty in a day.
+# Re-enable with: sudo rm /etc/yupei/no-suspend && reboot
+MARK=/var/lib/yupei/suspend-pending
+STRIKE=/var/lib/yupei/suspend-strike
+if [ -e $MARK ] && [ ! -e $STRIKE ]; then
+    mv $MARK $STRIKE
+    echo "suspend-guard: the last suspend did not resume; one more and suspend is disabled" >&2
+elif [ -e $MARK ]; then
+    mkdir -p /etc/yupei
+    {
+        echo "# Created at boot $(date '+%F %T'): the suspend that started at"
+        echo "# $(date -d "@$(cat $MARK)" '+%F %T' 2>/dev/null) never resumed. Delete this file to try again."
+    } > /etc/yupei/no-suspend
+    rm -f $MARK $STRIKE
+    echo "suspend-guard: the last suspend did not resume; suspend is now disabled (/etc/yupei/no-suspend)" >&2
+fi
+if [ -e /etc/yupei/no-suspend ]; then
+    # GNOME then hides Suspend, and autosleep stays idle.
+    systemctl mask --runtime --now sleep.target suspend.target >/dev/null 2>&1
+fi
+exit 0

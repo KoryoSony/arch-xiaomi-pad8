@@ -1,0 +1,11 @@
+[Unit]
+Description=Reboot into iPadOS (XNU loader in recovery_a)
+# "Reboot to iOS" in the quick settings starts this. The bootloader boots the
+# recovery partition on a "recovery" reboot; recovery_a holds the UEFI XNU
+# loader (Mu-yupei-xnu.img), which boots the kernel drive (boot_b) and the
+# iOS root (super). Any later reboot comes back to Arch.
+ConditionPathExists=/dev/disk/by-partlabel/recovery_a
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl reboot --reboot-argument=recovery

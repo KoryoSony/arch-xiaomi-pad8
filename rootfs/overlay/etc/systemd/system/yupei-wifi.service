@@ -2,12 +2,23 @@
 Description=Start Wi-Fi (WPSS + qca_cld3 WCN7750)
 After=yupei-firmware.service systemd-modules-load.service
 Wants=yupei-firmware.service
-Before=NetworkManager.service
+# Not Before=NetworkManager: the firmware takes ~10 s to come up, and that
+# held network.target, systemd-user-sessions and so the login screen back.
+# NetworkManager picks wlan0 up whenever it appears.
+
+# Started as soon as the driver is loaded, not after basic.target: that was 2 s
+# later, and the firmware calibration can run while the rest boots.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/lib/yupei/wifi-up
+TimeoutStartSec=90
+Restart=on-failure
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

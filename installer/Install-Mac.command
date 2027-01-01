@@ -29,13 +29,23 @@ fi
 
 # 2. The files.
 for f in boot.img init_boot.img; do [ -f "$f" ] || fail "$f is missing. Put all the downloaded files in this folder."; done
-parts=$(ls userdata.part*.img 2>/dev/null | sort -V)
-[ -n "$parts" ] || fail "userdata.part1.img (and the other parts) are missing. Put all the downloaded files in this folder."
-if [ -f SHA256SUMS ]; then
-    say "Checking the files are not broken..."
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --quiet SHA256SUMS || fail "a file is broken, download it again"
-    else shasum -a 256 -c --quiet SHA256SUMS || fail "a file is broken, download it again"; fi
-fi
+shopt -s nullglob
+found=(userdata.part*.img)
+[ ${#found[@]} -gt 0 ] || fail "userdata.part1.img (and the other parts) are missing. Put all the downloaded files in this folder."
+parts=()
+for ((n=1; n<=${#found[@]}; n++)); do
+    p=userdata.part${n}.img
+    [ -f "$p" ] || fail "missing $p; the userdata parts must be complete and consecutive"
+    parts+=("$p")
+done
+[ -f SHA256SUMS ] || fail "SHA256SUMS is missing. Download it with the image files."
+for f in boot.img init_boot.img "${parts[@]}"; do
+    awk -v file="$f" '$2 == file || $2 == "*" file { found=1 } END { exit !found }' SHA256SUMS ||
+        fail "$f has no checksum in SHA256SUMS"
+done
+say "Checking image checksums..."
+if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --quiet SHA256SUMS || fail "a file is broken, download it again"
+else shasum -a 256 -c --quiet SHA256SUMS || fail "a file is broken, download it again"; fi
 
 # 3. The tablet.
 say "Now put the tablet in FASTBOOT mode:"
@@ -58,8 +68,8 @@ read -r -p "Type YES and press Enter to continue: " ok
 say "Installing... (do not unplug the tablet, this takes a few minutes)"
 "$FB" flash boot boot.img
 "$FB" flash init_boot init_boot.img
-n=0; total=$(echo "$parts" | wc -l | tr -d ' ')
-for p in $parts; do
+n=0; total=${#parts[@]}
+for p in "${parts[@]}"; do
     n=$((n + 1)); say "Installing the system, part $n of $total..."
     "$FB" flash userdata "$p"
 done

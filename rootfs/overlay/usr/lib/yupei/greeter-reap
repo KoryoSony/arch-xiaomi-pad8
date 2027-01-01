@@ -1,0 +1,22 @@
+#!/bin/sh
+# gdm keeps its login-screen session (a second gnome-shell, portals, gjs:
+# ~1 GB of RAM + GPU memory) running after the user has logged in, and its
+# frozen gsd-power holds a sleep delay lock that adds 5 s to every suspend.
+# This tablet has one user and no user switching: once a user session is
+# active on seat0, end the greeter. gdm starts a fresh one at logout.
+# Run from user@.service (ExecStartPost) with a delay, see 10-yupei-greeter-reap.conf.
+for i in $(seq 1 30); do
+    active=$(loginctl list-sessions --no-legend 2>/dev/null | while read -r id uid user seat rest; do
+        [ "$seat" = seat0 ] || continue
+        [ "$(loginctl show-session "$id" -p Class --value)" = user ] || continue
+        [ "$(loginctl show-session "$id" -p State --value)" = active ] && echo "$user"
+    done | head -n1)
+    if [ -n "$active" ] && [ "$active" != gdm-greeter ]; then
+        if loginctl show-user gdm-greeter >/dev/null 2>&1; then
+            echo "greeter-reap: $active is active on seat0, ending the gdm greeter"
+            loginctl terminate-user gdm-greeter
+        fi
+        exit 0
+    fi
+    sleep 2
+done

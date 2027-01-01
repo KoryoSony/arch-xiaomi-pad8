@@ -8,7 +8,8 @@
 # has no Mesa GL driver on KGSL, and the display device (msm_drm) none at all.
 GALLIUM_DRIVER=zink
 MESA_LOADER_DRIVER_OVERRIDE=zink
+MOZ_ENABLE_WAYLAND=1
 # No user namespaces on this kernel: GNOME's image loader cannot sandbox.
 GLYCIN_DISABLE_SANDBOX=1
 # Patched GNOME Shell login screen (/usr/lib/yupei/shell-overlays).
-G_RESOURCE_OVERLAYS=/org/gnome/shell/gdm/loginDialog.js=/var/lib/yupei/shell-overlay/gdm/loginDialog.js:/org/gnome/shell/ui/unlockDialog.js=/var/lib/yupei/shell-overlay/ui/unlockDialog.js
+G_RESOURCE_OVERLAYS=/org/gnome/shell/gdm/loginDialog.js=/var/lib/yupei/shell-overlay/gdm/loginDialog.js:/org/gnome/shell/ui/unlockDialog.js=/var/lib/yupei/shell-overlay/ui/unlockDialog.js:/org/gnome/shell/ui/keyboard.js=/var/lib/yupei/shell-overlay/ui/keyboard.js

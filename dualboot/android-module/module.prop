@@ -1,0 +1,6 @@
+id=yupei-dualboot
+name=Linux dual boot (Xiaomi Pad 8)
+version=1
+versionCode=1
+author=koryo
+description=Action button: restart into Linux. Puts Linux back into the recovery partitions after a HyperOS update.

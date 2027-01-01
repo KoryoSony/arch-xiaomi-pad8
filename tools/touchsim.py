@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Touch decoder tests: python3 tools/touchsim.py <typing|adjacent|short|edges|flick|swipe> out.rec
+# Touch decoder tests: python3 tools/touchsim.py <typing|adjacent|short|edges|flick|swipe|hold|longhold> out.rec
 # then: yupei-touchd --replay out.rec  (each scenario prints the touches it expects)
 # Synthetic THP recordings: Gaussian finger blobs on a noisy baseline.
 # Writes the yupei-touchd recording format and the expected touches.
@@ -76,6 +76,13 @@ elif scen == 'hold':
         frames.append(frame([(1600.0, 1000.0, 900)]))
     for k in range(60):
         frames.append(frame([(1600.0 + 1500.0 * k / 120, 1000.0, 900)]))
+    frames.append(frame([]))
+    expect = [(1600, 1000)]
+elif scen == 'longhold':
+    # A real stationary finger must stay down past the old eight-second
+    # stuck-cell timeout, then lift when it is removed.
+    for k in range(10 * FPS):
+        frames.append(frame([(1600.0, 1000.0, 900)]))
     frames.append(frame([]))
     expect = [(1600, 1000)]
 elif scen == 'swipe':

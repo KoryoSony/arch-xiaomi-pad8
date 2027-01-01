@@ -16,6 +16,7 @@
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
+#include <linux/dma-buf.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +33,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,6 +55,10 @@ static struct drm_mode_modeinfo mode;
 struct dumb { uint32_t fb, pitch; uint8_t *map; };
 static struct dumb scan[2];
 static int front = -1, blanked, shown_idx;
+// active: the CRTC is lit (otherwise the next commit is a full modeset).
+// shown_fb: the framebuffer on screen (a dumb buffer or an imported DMA-BUF).
+static int active;
+static uint32_t shown_fb;
 
 static void kio(unsigned long req, void *arg, const char *what)
 {
@@ -169,11 +177,14 @@ static void kms_init(void)
 	mode_blob = mb.blob_id;
 }
 
-static void kms_show(int idx)
+// Show fb on both planes (one per DSI half). With nonblock, the commit
+// returns at once and a page-flip event arrives on the DRM fd at the vblank
+// that shows it; a modeset always blocks. Returns 0, or -errno.
+static int kms_commit(uint32_t fb, int nonblock)
 {
 	uint32_t objs[4], counts[4], props[32];
 	uint64_t vals[32];
-	int no = 0, k = 0, modeset = front < 0;
+	int no = 0, k = 0, modeset = !active;
 	uint32_t w = mode.hdisplay / 2, h = mode.vdisplay;
 	if (modeset) {
 		objs[no] = conn_id; counts[no++] = 1;
@@ -186,7 +197,7 @@ static void kms_show(int idx)
 		uint32_t p = planes[i], t = DRM_MODE_OBJECT_PLANE;
 		objs[no] = p;
 		counts[no++] = modeset ? 10 : 1;
-		props[k] = prop(p, t, "FB_ID"); vals[k++] = scan[idx].fb;
+		props[k] = prop(p, t, "FB_ID"); vals[k++] = fb;
 		if (modeset) {
 			props[k] = prop(p, t, "CRTC_ID"); vals[k++] = crtc_id;
 			props[k] = prop(p, t, "SRC_X"); vals[k++] = (uint64_t)(i * w) << 16;
@@ -200,11 +211,26 @@ static void kms_show(int idx)
 		}
 	}
 	struct drm_mode_atomic at = {
-		.flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0,
+		.flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET
+				 : nonblock ? DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT : 0,
 		.count_objs = no, .objs_ptr = U64(objs), .count_props_ptr = U64(counts),
 		.props_ptr = U64(props), .prop_values_ptr = U64(vals),
 	};
-	kio(DRM_IOCTL_MODE_ATOMIC, &at, "ATOMIC commit");
+	if (ioctl(drm, DRM_IOCTL_MODE_ATOMIC, &at) < 0)
+		return -errno;
+	active = 1;
+	shown_fb = fb;
+	return modeset || !nonblock ? 1 : 0;   // 1: already on screen, no event follows
+}
+
+// Show dumb buffer idx (blocking).
+static void kms_show(int idx)
+{
+	int r = kms_commit(scan[idx].fb, 0);
+	if (r < 0) {
+		errno = -r;
+		die("ATOMIC commit");
+	}
 	front = idx;
 	shown_idx = idx;
 }
@@ -231,7 +257,7 @@ static void kms_blank(void)
 	};
 	if (ioctl(drm, DRM_IOCTL_MODE_ATOMIC, &at) < 0)
 		fprintf(stderr, "yupei-present-gnome: blank failed: %s\n", strerror(errno));
-	front = -1;   // next kms_show() does a full modeset
+	active = 0;   // next commit does a full modeset
 }
 
 /* -------------------------------------------------------- GNOME D-Bus */
@@ -389,8 +415,10 @@ static void *touch_thread(void *arg)
 static void touch_loop(int fd, const char *name, int oriented)
 {
 	struct input_absinfo ax, ay;
-	ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax);
-	ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay);
+	if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 ||
+	    ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0 ||
+	    ax.maximum <= 0 || ay.maximum <= 0)
+		return;
 	const char *e;
 	int swap = (e = getenv("YUPEI_TOUCH_SWAP")) ? atoi(e) : !oriented;
 	int inv_x = (e = getenv("YUPEI_TOUCH_INVERT_X")) ? atoi(e) : 0;
@@ -411,7 +439,9 @@ static void touch_loop(int fd, const char *name, int oriented)
 	while (read(fd, &ev, sizeof ev) == sizeof ev) {
 		if (ev.type == EV_ABS) {
 			if (ev.code == ABS_MT_SLOT)
-				slot = ev.value < MAXS ? ev.value : MAXS - 1;
+				slot = ev.value >= 0 && ev.value < MAXS ? ev.value : MAXS;
+			else if (slot == MAXS)
+				continue;
 			else if (ev.code == ABS_MT_TRACKING_ID)
 				s[slot].id = ev.value, s[slot].dirty = 1;
 			else if (ev.code == ABS_MT_POSITION_X)
@@ -552,19 +582,297 @@ static struct pw_stream *stream;
 static struct pw_core *core;
 static struct spa_video_info_raw info;
 
+static int use_dmabuf;
+static double copy_ms, commit_ms;
+
 static void on_param_changed(void *d, uint32_t id, const struct spa_pod *param)
 {
 	if (!param || id != SPA_PARAM_Format)
 		return;
 	spa_format_video_raw_parse(param, &info);
-	fprintf(stderr, "yupei-present-gnome: stream %ux%u format %u\n",
-		info.size.width, info.size.height, info.format);
+	fprintf(stderr, "yupei-present-gnome: stream %ux%u format %u, max %u/%u fps\n",
+		info.size.width, info.size.height, info.format, info.max_framerate.num, info.max_framerate.denom);
+	// A format with a modifier means mutter renders into DMA-BUFs that we can
+	// scan out directly; otherwise it copies frames into shared memory.
+	use_dmabuf = (info.flags & SPA_VIDEO_FLAG_MODIFIER) != 0;
+	fprintf(stderr, "yupei-present-gnome: %s, modifier 0x%llx\n",
+		use_dmabuf ? "zero-copy DMA-BUF scanout" : "shared-memory copy",
+		(unsigned long long)info.modifier);
 	uint8_t buf[256];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
 	const struct spa_pod *p = spa_pod_builder_add_object(&b,
 		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-		SPA_PARAM_BUFFERS_dataType, SPA_POD_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
+		// 4 buffers: one on screen, one queued for the next flip, two for mutter.
+		SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 3, 8),
+		SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(use_dmabuf ? (1 << SPA_DATA_DmaBuf)
+							: (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
 	pw_stream_update_params(stream, &p, 1);
+}
+
+/* ------------------------------------------------- zero-copy scanout */
+
+// Each DMA-BUF from mutter is imported once as a KMS framebuffer (kept in
+// pw_buffer.user_data). A buffer stays dequeued while it is on screen or
+// waiting to flip, so mutter never renders into a buffer being scanned out.
+static struct pw_buffer *on_screen, *flipping, *next_buf;
+static unsigned n_recv, n_flip, n_done, n_bufs, n_waited;
+static struct pw_loop *pwloop;
+
+// Frames whose GPU rendering has not finished yet. mutter hands a buffer over
+// as soon as its draw is submitted (msm_drm has no syncobj, so no explicit
+// sync); scanning it out then shows a half-drawn frame. Its DMA-BUF carries
+// KGSL's implicit fence: export it as a sync_file and flip only once it has
+// signalled. Kept in arrival order (the GPU finishes them in order).
+#define MAX_WAIT 3
+static struct waiting { struct pw_buffer *b; struct spa_source *src; double t; } wait_q[MAX_WAIT];
+
+// Frame-time statistics, logged with the fps line: gaps between mutter's
+// frames while something moves (< 100 ms apart), and how long each frame
+// waited for the GPU after mutter handed it over.
+static double now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+// Tell yupei-gpu-power (abstract socket) to raise the GPU clock floor now:
+// 't' = frames started after a pause, 's' = a frame was slow on the GPU.
+// It otherwise polls the GPU load and would react only after the first
+// frames of an animation had already run at the idle clock.
+static void gpu_hint(char c)
+{
+	static int fd = -1;
+	static const char name[] = "yupei-gpu-power";
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	if (fd < 0)
+		fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return;
+	memcpy(a.sun_path + 1, name, sizeof name - 1);
+	sendto(fd, &c, 1, MSG_DONTWAIT, (struct sockaddr *)&a, offsetof(struct sockaddr_un, sun_path) + sizeof name);
+}
+static unsigned gap_hist[6], gpu_hist[6];   // <7, 7-10, 10-14, 14-21, 21-35, >=35 ms
+static double gpu_max, last_frame_ms;
+static void hist_add(unsigned *h, double ms)
+{
+	static const double edge[5] = { 7, 10, 14, 21, 35 };
+	int i = 0;
+	while (i < 5 && ms >= edge[i])
+		i++;
+	h[i]++;
+}
+static int n_wait;
+
+static uint32_t import_fb(struct pw_buffer *b)
+{
+	struct spa_data *sd = &b->buffer->datas[0];
+	if (sd->type != SPA_DATA_DmaBuf || sd->fd < 0 || !sd->chunk)
+		return 0;
+	struct drm_prime_handle ph = { .fd = (int)sd->fd };
+	if (ioctl(drm, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph) < 0) {
+		fprintf(stderr, "yupei-present-gnome: PRIME import: %s\n", strerror(errno));
+		return 0;
+	}
+	struct drm_mode_fb_cmd2 fb = {
+		.width = info.size.width, .height = info.size.height,
+		.pixel_format = DRM_FORMAT_XRGB8888,   // SPA BGRx/BGRA (alpha ignored)
+	};
+	fb.handles[0] = ph.handle;
+	fb.pitches[0] = sd->chunk->stride;
+	fb.offsets[0] = sd->chunk->offset;
+	if (info.modifier != DRM_FORMAT_MOD_INVALID) {
+		fb.flags = DRM_MODE_FB_MODIFIERS;
+		fb.modifier[0] = info.modifier;
+	}
+	int r = ioctl(drm, DRM_IOCTL_MODE_ADDFB2, &fb);
+	int e = errno;
+	struct drm_gem_close gc = { .handle = ph.handle };
+	ioctl(drm, DRM_IOCTL_GEM_CLOSE, &gc);   // the framebuffer keeps its own reference
+	if (r < 0) {
+		fprintf(stderr, "yupei-present-gnome: ADDFB2 dmabuf %ux%u stride %u: %s\n",
+			fb.width, fb.height, fb.pitches[0], strerror(e));
+		return 0;
+	}
+	return fb.fb_id;
+}
+
+static void on_add_buffer(void *d, struct pw_buffer *b)
+{
+	b->user_data = NULL;
+	n_bufs++;
+}
+
+static void on_remove_buffer(void *d, struct pw_buffer *b)
+{
+	uint32_t fb = (uint32_t)(uintptr_t)b->user_data;
+	if (b == on_screen)
+		on_screen = NULL;
+	if (b == flipping)
+		flipping = NULL;
+	if (b == next_buf)
+		next_buf = NULL;
+	for (int i = 0; i < n_wait; i++)
+		if (wait_q[i].b == b) {
+			pw_loop_destroy_source(pwloop, wait_q[i].src);
+			memmove(&wait_q[i], &wait_q[i + 1], (n_wait - i - 1) * sizeof *wait_q);
+			n_wait--;
+			break;
+		}
+	// Still scanned out: keep the framebuffer (it holds the memory) until
+	// the next frame replaces it; RMFB on the shown fb would blank the panel.
+	if (fb && fb != shown_fb) {
+		ioctl(drm, DRM_IOCTL_MODE_RMFB, &fb);
+	}
+	b->user_data = NULL;
+}
+
+static void count_frame(void);
+
+// Start the flip to b; false if it could not be shown (b is then requeued).
+static int flip_to(struct pw_buffer *b)
+{
+	uint32_t fb = (uint32_t)(uintptr_t)b->user_data;
+	if (!fb) {
+		fb = import_fb(b);
+		if (!fb) {
+			pw_stream_queue_buffer(stream, b);
+			return 0;
+		}
+		b->user_data = (void *)(uintptr_t)fb;
+	}
+	int r = kms_commit(fb, 1);
+	if (r < 0) {
+		fprintf(stderr, "yupei-present-gnome: flip: %s\n", strerror(-r));
+		pw_stream_queue_buffer(stream, b);
+		return 0;
+	}
+	count_frame();
+	n_flip++;
+	if (r == 1) {   // modeset: shown already
+		if (on_screen)
+			pw_stream_queue_buffer(stream, on_screen);
+		on_screen = b;
+	} else {
+		flipping = b;
+	}
+	return 1;
+}
+
+// DRM fd readable: a flip finished. Release the buffer it replaced and
+// start the newest frame that arrived in the meantime.
+static void on_drm_event(void *data, int fd, uint32_t mask)
+{
+	char ev[1024];
+	ssize_t n = read(drm, ev, sizeof ev);
+	int done = 0;
+	for (ssize_t o = 0; n > 0 && o + (ssize_t)sizeof(struct drm_event) <= n;) {
+		struct drm_event *e = (struct drm_event *)(ev + o);
+		if (e->type == DRM_EVENT_FLIP_COMPLETE)
+			done = 1, n_done++;
+		o += e->length ? e->length : n;
+	}
+	if (!done || !flipping)
+		return;
+	if (on_screen)
+		pw_stream_queue_buffer(stream, on_screen);
+	on_screen = flipping;
+	flipping = NULL;
+	if (blanked) {
+		kms_blank();
+		if (next_buf)
+			pw_stream_queue_buffer(stream, next_buf);
+		next_buf = NULL;
+		return;
+	}
+	if (next_buf) {
+		struct pw_buffer *b = next_buf;
+		next_buf = NULL;
+		flip_to(b);
+	}
+}
+
+// A finished frame: flip now, or after the flip in flight (newest wins).
+static void frame_ready(struct pw_buffer *b)
+{
+	if (blanked) {   // the screen went off while this frame was rendering
+		pw_stream_queue_buffer(stream, b);
+		return;
+	}
+	if (flipping) {
+		if (next_buf)
+			pw_stream_queue_buffer(stream, next_buf);
+		next_buf = b;
+		return;
+	}
+	flip_to(b);
+}
+
+// A waiting frame's fence signalled: it and every older frame are done.
+// Show it; give the older ones straight back to mutter.
+static void on_fence(void *data, int fd, uint32_t mask)
+{
+	struct pw_buffer *b = data;
+	int k;
+	for (k = 0; k < n_wait && wait_q[k].b != b; k++);
+	if (k == n_wait)
+		return;
+	double w = now_ms() - wait_q[k].t;
+	hist_add(gpu_hist, w);
+	if (w > 5)
+		gpu_hint('s');
+	if (w > gpu_max)
+		gpu_max = w;
+	for (int i = 0; i <= k; i++) {
+		pw_loop_destroy_source(pwloop, wait_q[i].src);   // closes the sync_file
+		if (i < k)
+			pw_stream_queue_buffer(stream, wait_q[i].b);
+	}
+	memmove(&wait_q[0], &wait_q[k + 1], (n_wait - k - 1) * sizeof *wait_q);
+	n_wait -= k + 1;
+	frame_ready(b);
+}
+
+static void present_dmabuf(struct pw_buffer *b)
+{
+	struct spa_data *sd = &b->buffer->datas[0];
+	if (!sd->chunk || !sd->chunk->size || (sd->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+		pw_stream_queue_buffer(stream, b);
+		return;
+	}
+	n_recv++;
+	double t = now_ms();
+	if (last_frame_ms && t - last_frame_ms < 100)
+		hist_add(gap_hist, t - last_frame_ms);
+	else
+		gpu_hint('t');   // first frame after a pause
+	{
+		static double last_hint;   // keep the floor up while frames flow
+		if (t - last_hint > 200) {
+			gpu_hint('t');
+			last_hint = t;
+		}
+	}
+	last_frame_ms = t;
+	struct dma_buf_export_sync_file es = { .flags = DMA_BUF_SYNC_READ, .fd = -1 };
+	if (ioctl((int)sd->fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &es) == 0) {
+		struct pollfd pf = { .fd = es.fd, .events = POLLIN };
+		if (poll(&pf, 1, 0) == 0) {   // still rendering: wait for it
+			if (n_wait == MAX_WAIT) {   // drop the oldest waiting frame
+				pw_loop_destroy_source(pwloop, wait_q[0].src);
+				pw_stream_queue_buffer(stream, wait_q[0].b);
+				memmove(&wait_q[0], &wait_q[1], (MAX_WAIT - 1) * sizeof *wait_q);
+				n_wait--;
+			}
+			wait_q[n_wait].b = b;
+			wait_q[n_wait].t = t;
+			wait_q[n_wait].src = pw_loop_add_io(pwloop, es.fd, SPA_IO_IN, true, on_fence, b);
+			n_wait++;
+			n_waited++;
+			return;
+		}
+		close(es.fd);
+	}
+	frame_ready(b);
 }
 
 static void on_process(void *d)
@@ -581,36 +889,78 @@ static void on_process(void *d)
 		pw_stream_queue_buffer(stream, b);
 		return;
 	}
+	if (!b->buffer || !b->buffer->n_datas) {
+		pw_stream_queue_buffer(stream, b);
+		return;
+	}
+	if (use_dmabuf) {
+		present_dmabuf(b);
+		return;
+	}
 	struct spa_data *sd = &b->buffer->datas[0];
 	static unsigned frames;
 	if (frames++ < 5 || frames % 600 == 0)
 		fprintf(stderr, "yupei-present-gnome: frame %u type=%u data=%p size=%u stride=%d flags=0x%x\n",
-			frames, sd->type, sd->data, sd->chunk->size, sd->chunk->stride, sd->chunk->flags);
-	if (sd->data && sd->chunk->size && !(sd->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+			frames, sd->type, sd->data, sd->chunk ? sd->chunk->size : 0,
+			sd->chunk ? sd->chunk->stride : 0, sd->chunk ? sd->chunk->flags : 0);
+	if (sd->data && sd->chunk && sd->chunk->size &&
+	    !(sd->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
 		uint8_t *src = (uint8_t *)sd->data + sd->chunk->offset;
 		int stride = sd->chunk->stride ? sd->chunk->stride : (int)info.size.width * 4;
 		struct dumb *dst = &scan[front ^ 1];
 		uint32_t w = info.size.width < mode.hdisplay ? info.size.width : mode.hdisplay;
 		uint32_t h = info.size.height < mode.vdisplay ? info.size.height : mode.vdisplay;
+		size_t need = h ? (size_t)(h - 1) * (stride > 0 ? (size_t)stride : 0) + (size_t)w * 4 : 0;
+		if (stride <= 0 || (size_t)stride < (size_t)w * 4 ||
+		    sd->chunk->offset > sd->maxsize ||
+		    need > sd->chunk->size || need > sd->maxsize - sd->chunk->offset) {
+			fprintf(stderr, "yupei-present-gnome: invalid PipeWire frame geometry\n");
+			pw_stream_queue_buffer(stream, b);
+			return;
+		}
+		struct timespec c0, c1, c2;
+		clock_gettime(CLOCK_MONOTONIC, &c0);
 		for (uint32_t y = 0; y < h; y++)
 			memcpy(dst->map + (size_t)y * dst->pitch, src + (size_t)y * stride, w * 4);
+		clock_gettime(CLOCK_MONOTONIC, &c1);
 		kms_show(front ^ 1);
-		// Frames shown per second, logged every 10 s.
-		static unsigned shown;
-		static struct timespec t0;
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (!t0.tv_sec)
-			t0 = now;
-		shown++;
-		double el = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
-		if (el >= 10) {
-			fprintf(stderr, "yupei-present-gnome: %.1f fps\n", shown / el);
-			shown = 0;
-			t0 = now;
-		}
+		clock_gettime(CLOCK_MONOTONIC, &c2);
+		copy_ms += (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6;
+		commit_ms += (c2.tv_sec - c1.tv_sec) * 1e3 + (c2.tv_nsec - c1.tv_nsec) / 1e6;
+		count_frame();
 	}
 	pw_stream_queue_buffer(stream, b);
+}
+
+// Frames shown per second, logged every 10 s.
+static void count_frame(void)
+{
+	static unsigned shown;
+	static struct timespec t0;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (!t0.tv_sec)
+		t0 = now;
+	shown++;
+	double el = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
+	if (el >= 10) {
+		if (use_dmabuf) {
+			fprintf(stderr, "yupei-present-gnome: %.1f fps (zero-copy; %u frames in, %u flips) "
+				"gaps <7/7-10/10-14/14-21/21-35/35+ ms: %u/%u/%u/%u/%u/%u, "
+				"GPU wait: %u/%u/%u/%u/%u/%u max %.1f ms\n",
+				shown / el, n_recv, n_flip,
+				gap_hist[0], gap_hist[1], gap_hist[2], gap_hist[3], gap_hist[4], gap_hist[5],
+				gpu_hist[0], gpu_hist[1], gpu_hist[2], gpu_hist[3], gpu_hist[4], gpu_hist[5], gpu_max);
+			memset(gap_hist, 0, sizeof gap_hist);
+			memset(gpu_hist, 0, sizeof gpu_hist);
+			gpu_max = 0;
+		} else
+			fprintf(stderr, "yupei-present-gnome: %.1f fps (copy %.2f ms, commit %.2f ms per frame)\n",
+				shown / el, copy_ms / shown, commit_ms / shown);
+		copy_ms = commit_ms = 0;
+		shown = 0;
+		t0 = now;
+	}
 }
 
 static int was_streaming;
@@ -632,6 +982,8 @@ static const struct pw_stream_events stream_events = {
 	.state_changed = on_state_changed,
 	.param_changed = on_param_changed,
 	.process = on_process,
+	.add_buffer = on_add_buffer,
+	.remove_buffer = on_remove_buffer,
 };
 
 // SIGUSR1 (/usr/lib/yupei/screen-toggle, short power-key press): screen off/on.
@@ -645,10 +997,14 @@ static void on_toggle(void *data, int signo)
 			       g_variant_new("(ssv)", "org.gnome.Mutter.DisplayConfig", "PowerSaveMode",
 					     g_variant_new_int32(blanked ? 3 : 0)),
 			       NULL, 0, -1, NULL, NULL, NULL);
-	if (blanked)
-		kms_blank();
-	else
+	if (blanked) {
+		if (!flipping)   // otherwise on_drm_event blanks once the flip lands
+			kms_blank();
+	} else if (use_dmabuf && on_screen && on_screen->user_data) {
+		kms_commit((uint32_t)(uintptr_t)on_screen->user_data, 0);
+	} else {
 		kms_show(shown_idx);
+	}
 }
 
 // D-Bus signals (session Closed) are dispatched on GLib's default context,
@@ -678,35 +1034,58 @@ int main(int argc, char **argv)
 
 	pw_init(&argc, &argv);
 	struct pw_main_loop *loop = pw_main_loop_new(NULL);
+	pwloop = pw_main_loop_get_loop(loop);
 	pw_loop_add_signal(pw_main_loop_get_loop(loop), SIGUSR1, on_toggle, NULL);
 	struct pw_context *ctx = pw_context_new(pw_main_loop_get_loop(loop), NULL, 0);
 	core = pw_context_connect(ctx, NULL, 0);
 	if (!core)
 		die("pipewire connect");
-	// Current PipeWire ignores the id passed to pw_stream_connect(); the session
-	// manager links by target.object (mutter's node id is its object.serial).
-	char target[16];
-	snprintf(target, sizeof target, "%u", node_id);
+	// No autoconnect: WirePlumber >= 0.5.19 fails the stream ("no target node
+	// available") because target.object would be mutter's node id, not its
+	// serial. gnome-session's pw-link loop links gnome-shell:output_1 to
+	// yupei-present-gnome:input_1 by port name instead.
 	stream = pw_stream_new(core, "yupei-present-gnome",
 			       pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
-						 PW_KEY_MEDIA_ROLE, "Screen", PW_KEY_TARGET_OBJECT, target, NULL));
+						 PW_KEY_MEDIA_ROLE, "Screen", NULL));
 	struct spa_hook hook;
 	pw_stream_add_listener(stream, &hook, &stream_events, NULL);
 
-	uint8_t buf[1024];
+	// First choice: linear DMA-BUFs (scanned out as they are). Fallback:
+	// shared memory, copied into dumb buffers. YUPEI_NO_DMABUF=1 forces the copy.
+	uint8_t buf[2048];
 	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf);
-	const struct spa_pod *params[1];
-	params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-		SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-		SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-		SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx,
-							       SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
-		SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(mode.hdisplay, mode.vdisplay)),
-		SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(mode.vrefresh, 1),
-									  &SPA_FRACTION(0, 1),
-									  &SPA_FRACTION(240, 1)));
+	const struct spa_pod *params[2];
+	int np = 0;
+	for (int dmabuf = getenv("YUPEI_NO_DMABUF") ? 0 : 1; dmabuf >= 0; dmabuf--) {
+		struct spa_pod_frame f;
+		spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+		spa_pod_builder_add(&b,
+			SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+			SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+			SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx,
+								       SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
+			SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&SPA_RECTANGLE(mode.hdisplay, mode.vdisplay)),
+			SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(0, 1),
+										  &SPA_FRACTION(0, 1),
+										  &SPA_FRACTION(1000, 1)),
+			// mutter skips any frame that comes sooner than 1/maxFramerate
+			// after the previous one; at maxFramerate = refresh rate, normal
+			// jitter dropped ~1 frame in 5 (113 of 144 fps). Ask for no limit:
+			// flips are paced by the panel's vblank and only the newest frame
+			// is kept (present_dmabuf).
+			SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(1000, 1),
+										     &SPA_FRACTION(1, 1),
+										     &SPA_FRACTION(1000, 1)),
+			0);
+		if (dmabuf) {
+			spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+			spa_pod_builder_long(&b, DRM_FORMAT_MOD_LINEAR);
+		}
+		params[np++] = spa_pod_builder_pop(&b, &f);
+	}
+	pw_loop_add_io(pw_main_loop_get_loop(loop), drm, SPA_IO_IN, false, on_drm_event, NULL);
 	if (pw_stream_connect(stream, PW_DIRECTION_INPUT, PW_ID_ANY,
-			      PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1) < 0)
+			      PW_STREAM_FLAG_MAP_BUFFERS, params, np) < 0)
 		die("pw_stream_connect");
 	pw_main_loop_run(loop);
 	return 0;

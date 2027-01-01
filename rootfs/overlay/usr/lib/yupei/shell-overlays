@@ -11,11 +11,31 @@
 #
 # unlockDialog.js: the lock screen only takes 3-finger touch swipes (touchpad
 # style); on a tablet, let one finger swipe it up, like the on-screen keyboard.
+# Unlock lag (measured 2026-12-03: 100-260 ms stalls during the swipe, even
+# with every clock at maximum): the background blur (radius 90 x scale) is a
+# very large blur on this 3200x2136 panel; blur with a smaller radius.
+# The rest of the stall was building the password prompt on the first swipe
+# frame (JS, CSS lookups, the avatar drawn with cairo/pixman: two 100-150 ms
+# main-thread bursts at full clocks). The prompt widget and avatar are now
+# built when the screen locks and painted once at opacity 1/255, so St caches
+# them; PAM still starts only when the swipe begins, as in stock GNOME.
+# Do NOT start verification (reset()/begin()) before the swipe: a cancelled
+# PAM conversation counts as a failed login in pam_faillock (3 = account
+# locked for 10 min, sudo included; happened 2026-12-03). For the same
+# reason a prompt that is waiting for the password is kept, not destroyed
+# (= cancelled), when the shield is swiped back down.
+#
+# keyboard.js: the on-screen keyboard typed a key on St.Button "clicked",
+# which goes through a click gesture: a second finger landing on the next key
+# before the first lifted (normal fast typing) cancelled or delayed keys.
+# Each key now types on its own touch end, per finger, so taps can overlap
+# like on a phone keyboard; a long press (accent popup) still types nothing.
 set -u
 D=/var/lib/yupei/shell-overlay
 L=$(ls /usr/lib/gnome-shell/libshell-*.so 2>/dev/null | head -1)
 rm -rf "$D" && mkdir -p "$D/gdm" "$D/ui"
 [ -n "$L" ] || exit 0
+
 gresource extract "$L" /org/gnome/shell/gdm/loginDialog.js > "$D/gdm/loginDialog.js.orig" || exit 0
 perl -0pe '
     s{(    _startSession\(serviceName\) \{\n)(        this\._bindOpacity\(\);\n(?:.*\n)*?            onComplete: \(\) => \{\n)                this\._greeter\.call_start_session_when_ready\(serviceName, true, null\)\.catch\(logError\);\n}
@@ -37,4 +57,34 @@ perl -0pe '
     rm -f "$D/ui/unlockDialog.js"
 }
 rm -f "$D/ui/unlockDialog.js.orig"
+[ -e "$D/ui/unlockDialog.js" ] && perl -0pi -e '
+    s{const BLUR_RADIUS = 90;}{const BLUR_RADIUS = 30; // yupei: was 90 (shell-overlays)} or exit 1;
+' "$D/ui/unlockDialog.js" || echo "shell-overlays: unlockDialog.js blur patch skipped" >&2
+[ -e "$D/ui/unlockDialog.js" ] && cp "$D/ui/unlockDialog.js" "$D/ui/unlockDialog.js.blur" && perl -0pi -e '
+    s#(    _ensureAuthPrompt\()\) \{\n#${1}createOnly = false) { // yupei: createOnly (shell-overlays)\n# or exit 1;
+    s{(            this\._promptBox\.add_child\(this\._authPrompt\);\n        \}\n)}{$1\n        if (createOnly)\n            return;\n} or exit 1;
+    s{(            this\._authPrompt\.updateSensitivity\(\n                \{sensitive: verificationStatus === AuthPromptStatus\.NOT_VERIFYING\}\);\n        \}\n)}
+     {$1        // yupei: a kept prompt (see _maybeDestroyAuthPrompt) lost the key\n        // focus when the shield came back down (shell-overlays).\n        if (verificationStatus === AuthPromptStatus.VERIFYING)\n            this._authPrompt._entry?.grab_key_focus();\n} or exit 1;
+    s{(        if \(resetType !== AuthPrompt\.ResetType\.DONT_PROVIDE_USERNAME\) \{\n)            this\._authPrompt\.setUser\(this\._user\);\n}
+     {$1            if (!this._authPrompt._yupeiUserSet) // yupei: prebuilt (shell-overlays)\n                this._authPrompt.setUser(this._user);\n            this._authPrompt._yupeiUserSet = true;\n} or exit 1;
+    s{(            this\.grab_key_focus\(\);\n\n)(        if \(this\._authPrompt\) \{\n            this\._authPrompt\.destroy\(\);)}
+     {$1        // yupei: keep a prompt that is idle or waiting for the password:\n        // destroying it cancels PAM, which pam_faillock counts (shell-overlays).\n        if (this._authPrompt &&\n            [AuthPromptStatus.NOT_VERIFYING, AuthPromptStatus.VERIFYING]\n                .includes(this._authPrompt.verificationStatus))\n            return;\n\n$2} or exit 1;
+    s{(    open\(\) \{\n        this\.show\(\);\n)}{$1        this._yupeiPrebuild();\n} or exit 1;
+    s{(    open\(\) \{\n)}{    // yupei: build the prompt (no PAM yet) and paint it once, nearly\n    // invisible, so the first swipe frame does not build it (shell-overlays).\n    _yupeiPrebuild() {\n        if (this._authPrompt)\n            return;\n        this._ensureAuthPrompt(true);\n        this._authPrompt.setUser(this._user);\n        this._authPrompt._yupeiUserSet = true;\n        if (this._adjustment.value > 0)\n            return;\n        this._promptBox.set({visible: true, opacity: 1});\n        let destroyed = false;\n        this.connect(\x27destroy\x27, () => (destroyed = true));\n        const id = global.stage.connect(\x27after-paint\x27, () => {\n            global.stage.disconnect(id);\n            if (!destroyed)\n                this._setTransitionProgress(this._adjustment.value);\n        });\n    }\n\n$1} or exit 1;
+' "$D/ui/unlockDialog.js" && rm -f "$D/ui/unlockDialog.js.blur" || {
+    echo "shell-overlays: unlockDialog.js prompt prebuild patch skipped" >&2
+    [ -e "$D/ui/unlockDialog.js.blur" ] && mv "$D/ui/unlockDialog.js.blur" "$D/ui/unlockDialog.js"
+}
+
+gresource extract "$L" /org/gnome/shell/ui/keyboard.js > "$D/ui/keyboard.js.orig" || exit 0
+perl -0pe '
+    s{(        const longPressGesture = new Clutter\.LongPressGesture\(\);\n        longPressGesture\.connect\(.recognize., \(\) => \{\n)}
+     {        // yupei: type on touch end, per finger (shell-overlays).\n        let longPressed = false;\n        let touchTyped = 0;\n$1            longPressed = true;\n} or exit 1;
+    s{(        button\.connect\(.clicked., \(\) => \{\n)(            if \(this\._keyval && button === this\.keyButton\)\n                this\.emit\(.keyval., this\._keyval\);\n            else if \(commitString\)\n                this\.emit\(.commit., commitString\);\n            else if \(!this\._hasAction\)\n                console\.error\(.Need keyval, commitString or an action.\);\n\n            this\.emit\(.released.\);\n            this\._hideSubkeys\(\);\n        \}\);\n)}
+     {        const type = () => {\n            if (this._keyval && button === this.keyButton)\n                this.emit(\x27keyval\x27, this._keyval);\n            else if (commitString)\n                this.emit(\x27commit\x27, commitString);\n            else if (!this._hasAction)\n                console.error(\x27Need keyval, commitString or an action\x27);\n\n            this.emit(\x27released\x27);\n            this._hideSubkeys();\n        };\n        button.connect(\x27touch-event\x27, (actor, event) => {\n            const t = event.type();\n            if (t === Clutter.EventType.TOUCH_BEGIN) {\n                longPressed = false;\n                button.add_style_pseudo_class(\x27active\x27);\n            } else if (t === Clutter.EventType.TOUCH_END || t === Clutter.EventType.TOUCH_CANCEL) {\n                button.remove_style_pseudo_class(\x27active\x27);\n                if (t === Clutter.EventType.TOUCH_END && !longPressed) {\n                    touchTyped = GLib.get_monotonic_time();\n                    type();\n                }\n            }\n            return Clutter.EVENT_PROPAGATE;\n        });\n        button.connect(\x27clicked\x27, () => {\n            // A touch already typed this key (the gesture may click too).\n            if (GLib.get_monotonic_time() - touchTyped < 500000)\n                return;\n            type();\n        });\n} or exit 1;
+' "$D/ui/keyboard.js.orig" > "$D/ui/keyboard.js" || {
+    echo "shell-overlays: keyboard.js no longer matches, using stock" >&2
+    rm -f "$D/ui/keyboard.js"
+}
+rm -f "$D/ui/keyboard.js.orig"
 exit 0

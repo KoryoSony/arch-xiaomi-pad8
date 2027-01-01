@@ -1,0 +1,16 @@
+[Unit]
+Description=Wall clock from the RTC and a saved offset
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target time-set.target systemd-timesyncd.service
+Wants=time-set.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/yupei/clock restore
+ExecStop=/usr/lib/yupei/clock save
+
+[Install]
+WantedBy=sysinit.target

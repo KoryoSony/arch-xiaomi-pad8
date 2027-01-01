@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Xiaomi Pad 8 native refresh default (login screen)
+Comment=Select 144 Hz on the login screen the first time it starts
+Exec=/usr/local/bin/yupei-refresh 144 --first-run
+NoDisplay=true
+X-GNOME-AutoRestart=false

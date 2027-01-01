@@ -1,9 +1,29 @@
+
+
+Since pkgrel 2.3 also what Firefox needs to use it with its sandbox on:
+- a flush that works on msm_vidc: drain, drop the pictures, restart the picture
+  queue, V4L2_DEC_CMD_START. A STREAMOFF of both queues makes the driver take
+  packets and return nothing.
+- the empty picture marked "last" before a stream change isn't the end; empty
+  pictures (hidden VP9 frames) aren't either; the start command waits for the last one.
+- no endless wait for a picture while the decoder still wants packets.
+- buffers for the sandboxed media process come from a small helper process that is
+  forked before the sandbox closes and may only allocate dma-heap memory; the
+  one-time GL check there runs on Mesa's software EGL
+  (/usr/share/yupei/egl-software.json).
+
+Pictures carry their duration (the driver returns only the timestamp). With 0 Firefox
+dropped each picture as soon as it was due and showed 30 of 60 per second.
+
 diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
-index f96c267..9e6a971 100644
+index 3b79152..c392aa3 100644
 --- a/libavcodec/v4l2_buffers.c
 +++ b/libavcodec/v4l2_buffers.c
-@@ -23,7 +23,13 @@
+@@ -21,10 +21,25 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
  
++#define _GNU_SOURCE
  #include <linux/videodev2.h>
  #include <sys/ioctl.h>
 +#include <fcntl.h>
@@ -14,9 +34,38 @@ index f96c267..9e6a971 100644
 +#include "libavutil/hwcontext_drm.h"
 +#include "libavutil/mem.h"
  #include <unistd.h>
++#include <stdio.h>
++#include <errno.h>
++#include <pthread.h>
++#include <string.h>
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
  #include <fcntl.h>
  #include <poll.h>
-@@ -306,6 +312,7 @@ static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, i
+ #include "libavcodec/avcodec.h"
+@@ -59,6 +74,10 @@ static inline AVRational v4l2_get_timebase(V4L2Buffer *avbuf)
+ 
+     if (s->avctx->pkt_timebase.num)
+         return s->avctx->pkt_timebase;
++    /* a decoder whose caller sets neither (Firefox): any fixed base keeps
++     * the values, 0/1 turned every timestamp into AV_NOPTS_VALUE */
++    if (!s->avctx->time_base.num || !s->avctx->time_base.den)
++        return v4l2_timebase;
+     return s->avctx->time_base;
+ }
+ 
+@@ -250,7 +269,7 @@ static void v4l2_free_buffer(void *opaque, uint8_t *unused)
+                 /* no need to queue more buffers to the driver */
+                 avbuf->status = V4L2BUF_AVAILABLE;
+             }
+-            else if (avbuf->context->streamon)
++            else if (avbuf->context->streamon || !V4L2_TYPE_IS_OUTPUT(avbuf->context->type))
+                 ff_v4l2_buffer_enqueue(avbuf);
+         }
+ 
+@@ -306,6 +325,7 @@ static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, i
      length = out->plane_info[plane].length;
      bytesused = FFMIN(size+offset, length);
  
@@ -24,7 +73,7 @@ index f96c267..9e6a971 100644
      memcpy((uint8_t*)out->plane_info[plane].mm_addr+offset, data, FFMIN(size, length-offset));
  
      if (V4L2_TYPE_IS_MULTIPLANAR(out->buf.type)) {
-@@ -438,6 +445,49 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+@@ -438,6 +458,83 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
      return v4l2_buffer_swframe_to_buf(frame, out);
  }
  
@@ -71,10 +120,44 @@ index f96c267..9e6a971 100644
 +    return 0;
 +}
 +
++static void v4l2_dur_put(V4L2m2mContext *s, int64_t pts, int64_t duration)
++{
++    unsigned i, n = FFMIN(s->dur_n, FF_ARRAY_ELEMS(s->dur));
++
++    if (pts == AV_NOPTS_VALUE)
++        return;
++    for (i = 0; i < n; i++)
++        if (s->dur[i].pts == pts)       /* queued again after EAGAIN, or a seek */
++            break;
++    if (i == n)
++        i = s->dur_n++ % FF_ARRAY_ELEMS(s->dur);
++    s->dur[i].pts      = pts;
++    s->dur[i].duration = FFMAX(duration, 0);
++}
++
++static int64_t v4l2_dur_get(V4L2m2mContext *s, int64_t pts)
++{
++    unsigned n = FFMIN(s->dur_n, FF_ARRAY_ELEMS(s->dur));
++    int64_t next = INT64_MAX;
++
++    if (pts == AV_NOPTS_VALUE)
++        return s->dur_last;
++    for (unsigned i = 0; i < n; i++) {
++        if (s->dur[i].pts == pts && s->dur[i].duration)
++            return s->dur_last = s->dur[i].duration;
++        if (s->dur[i].pts > pts)
++            next = FFMIN(next, s->dur[i].pts);
++    }
++    /* the packet had none: up to the next picture already sent to the driver */
++    if (next != INT64_MAX)
++        s->dur_last = next - pts;
++    return s->dur_last;
++}
++
  int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
  {
      int ret;
-@@ -445,7 +495,10 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+@@ -445,7 +542,10 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
      av_frame_unref(frame);
  
      /* 1. get references to the actual data */
@@ -86,7 +169,24 @@ index f96c267..9e6a971 100644
      if (ret)
          return ret;
  
-@@ -515,11 +568,143 @@ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)
+@@ -457,6 +557,7 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+     frame->color_range = v4l2_get_color_range(avbuf);
+     frame->color_trc = v4l2_get_color_trc(avbuf);
+     frame->pts = v4l2_get_pts(avbuf);
++    frame->duration = v4l2_dur_get(buf_to_m2mctx(avbuf), frame->pts);
+     frame->pkt_dts = AV_NOPTS_VALUE;
+     v4l2_get_interlacing(frame, avbuf);
+ 
+@@ -508,6 +609,8 @@ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)
+         return ret;
+ 
+     v4l2_set_pts(out, pkt->pts);
++    if (pkt->pts != AV_NOPTS_VALUE)
++        v4l2_dur_put(buf_to_m2mctx(out), v4l2_get_pts(out), pkt->duration);      /* as it will come back, rounding included */
+ 
+     if (pkt->flags & AV_PKT_FLAG_KEY)
+         out->flags = V4L2_BUF_FLAG_KEYFRAME;
+@@ -515,11 +618,253 @@ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)
      return 0;
  }
  
@@ -150,25 +250,135 @@ index f96c267..9e6a971 100644
 +    return fd;
 +}
 +
-+static int v4l2_dmabuf_alloc(size_t len)
++/*
++ * Firefox decodes in a sandboxed process that may use the decoder's device
++ * but not open /dev/dma_heap. The library is loaded before the sandbox is
++ * closed: there, and only there, a helper process is split off that does one
++ * thing, hand out new empty buffers over a socket. It ends with its parent.
++ */
++#define SOFT_EGL "/usr/share/yupei/egl-software.json"
++#define HEAP_MAX (256u << 20)
++static int heap_sock = -1;
++static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static int heap_new(size_t len)
 +{
-+    static const char *heaps[] = { "/dev/dma_heap/system", "/dev/dma_heap/qcom,system" };
-+    if (getenv("FFMPEG_V4L2_GBM"))
-+        return v4l2_gbm_alloc(len);
-+    for (int i = 0; i < FF_ARRAY_ELEMS(heaps); i++) {
-+        struct dma_heap_allocation_data alloc = {
-+            .len = len, .fd_flags = O_RDWR,
-+        };
-+        int heap = open(heaps[i], O_RDWR);
++    static const char *names[] = { "/dev/dma_heap/system", "/dev/dma_heap/qcom,system" };
++    for (int i = 0; i < 2; i++) {
++        struct dma_heap_allocation_data alloc = { .len = len, .fd_flags = O_RDWR | O_CLOEXEC };
++        int heap = open(names[i], O_RDWR | O_CLOEXEC), ret;
 +        if (heap < 0)
 +            continue;
-+        if (!ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
-+            close(heap);
-+            return alloc.fd;
-+        }
++        ret = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
 +        close(heap);
++        if (!ret)
++            return alloc.fd;
 +    }
-+    return v4l2_gbm_alloc(len);
++    return -1;
++}
++
++static void heap_serve(int sock)
++{
++    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
++    prctl(PR_SET_NAME, "video buffers");
++    dup2(sock, 3);
++    for (int i = 0; i < 3; i++)
++        close(i);
++    syscall(SYS_close_range, 4, ~0U, 0);
++    for (;;) {
++        union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } c = { { 0 } };
++        uint32_t len = 0;
++        struct iovec v = { &len, sizeof(len) };
++        struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
++        int fd = -1;
++        if (recvmsg(3, &m, 0) != sizeof(len))
++            _exit(0);
++        if (len && len <= HEAP_MAX)
++            fd = heap_new(len);
++        if (fd >= 0) {
++            m.msg_control = c.b;
++            m.msg_controllen = sizeof(c.b);
++            c.h.cmsg_level = SOL_SOCKET;
++            c.h.cmsg_type  = SCM_RIGHTS;
++            c.h.cmsg_len   = CMSG_LEN(sizeof(int));
++            memcpy(CMSG_DATA(&c.h), &fd, sizeof(fd));
++        }
++        if (sendmsg(3, &m, MSG_NOSIGNAL) < 0)
++            _exit(0);
++        if (fd >= 0)
++            close(fd);
++    }
++}
++
++__attribute__((constructor)) static void heap_start(void)
++{
++    char b[4096];
++    int f = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC), n, sv[2], rdd = 0, child = 0;
++    pid_t p1;
++    if (f < 0)
++        return;
++    n = read(f, b, sizeof(b) - 1);
++    close(f);
++    if (n <= 0)
++        return;
++    b[n] = 0;
++    for (int i = 0; i < n; i++)             /* Firefox writes it again as one string */
++        if (b[i] == ' ')
++            b[i] = 0;
++    for (char *p = b; p < b + n; p += strlen(p) + 1) {
++        rdd   |= !strcmp(p, "rdd");
++        child |= !strcmp(p, "-contentproc");
++    }
++    if (!rdd || !child || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) < 0)
++        return;
++    /* Before it uses the decoder, Firefox makes one GL texture of a picture in this
++     * process to see that it can. The sandbox closes the GPU here, so Mesa's software
++     * renderer does that; what is shown is drawn by the browser's own process. */
++    if (!access(SOFT_EGL, R_OK)) {
++        setenv("__EGL_VENDOR_LIBRARY_FILENAMES", SOFT_EGL, 1);
++        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
++        setenv("GALLIUM_DRIVER", "llvmpipe", 1);
++        unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
++    }
++    switch (p1 = fork()) {
++    case 0:
++        if (fork() == 0)        /* not a child the browser could wait for */
++            heap_serve(sv[1]);
++        _exit(0);
++    case -1:
++        close(sv[0]);
++        break;
++    default:
++        while (waitpid(p1, NULL, 0) < 0 && errno == EINTR);
++        heap_sock = sv[0];
++    }
++    close(sv[1]);
++}
++
++static int heap_ask(size_t len)
++{
++    union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } c;
++    uint32_t l = len;
++    struct iovec v = { &l, sizeof(l) };
++    struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1 };
++    int fd = -1;
++    if (heap_sock < 0 || len > HEAP_MAX)
++        return -1;
++    pthread_mutex_lock(&heap_lock);
++    if (sendmsg(heap_sock, &m, MSG_NOSIGNAL) == sizeof(l)) {
++        m.msg_control = c.b;
++        m.msg_controllen = sizeof(c.b);
++        if (recvmsg(heap_sock, &m, MSG_CMSG_CLOEXEC) == sizeof(l) && m.msg_controllen >= CMSG_LEN(sizeof(int)))
++            memcpy(&fd, CMSG_DATA(&c.h), sizeof(fd));
++    }
++    pthread_mutex_unlock(&heap_lock);
++    return fd;
++}
++
++static int v4l2_dmabuf_alloc(size_t len)
++{
++    int fd = getenv("FFMPEG_V4L2_GBM") ? -1 : heap_sock >= 0 ? heap_ask(len) : heap_new(len);
++    return fd >= 0 ? fd : v4l2_gbm_alloc(len);
 +}
 +
 +static int v4l2_buffer_initialize_dmabuf(V4L2Buffer *avbuf, int index)
@@ -230,7 +440,7 @@ index f96c267..9e6a971 100644
      avbuf->buf.memory = V4L2_MEMORY_MMAP;
      avbuf->buf.type = ctx->type;
      avbuf->buf.index = index;
-@@ -588,6 +773,20 @@ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
+@@ -588,6 +933,20 @@ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
  
      avbuf->buf.flags = avbuf->flags;
  
@@ -273,10 +483,22 @@ index e35b161..731f727 100644
  
  #endif // AVCODEC_V4L2_BUFFERS_H
 diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
-index be1df37..10670ef 100644
+index be1df37..bf93fef 100644
 --- a/libavcodec/v4l2_context.c
 +++ b/libavcodec/v4l2_context.c
-@@ -377,7 +377,7 @@ start:
+@@ -206,7 +206,10 @@ static int v4l2_handle_event(V4L2Context *ctx)
+         s->capture.width = v4l2_get_width(&cap_fmt);
+         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+     } else {
+-        v4l2_start_decode(ctx);
++        /* msm_vidc ends the stream before the change with an empty last picture;
++         * a start only counts once that has been taken (v4l2_dequeue_v4l2buf) */
++        if (!s->use_dmabuf)
++            v4l2_start_decode(ctx);
+         return 0;
+     }
+ 
+@@ -377,7 +380,7 @@ start:
  
  dequeue:
          memset(&buf, 0, sizeof(buf));
@@ -285,7 +507,54 @@ index be1df37..10670ef 100644
          buf.type = ctx->type;
          if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
              memset(planes, 0, sizeof(planes));
-@@ -416,6 +416,9 @@ dequeue:
+@@ -387,6 +390,15 @@ dequeue:
+ 
+         ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_DQBUF, &buf);
+         if (ret) {
++            /* EPIPE: the last picture before a change of the source or of a drain is out.
++             * The first isn't the end: its event comes and v4l2_handle_event goes on. */
++            if (errno == EPIPE && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
++                if (!ctx_to_m2mctx(ctx)->draining) {
++                    v4l2_start_decode(ctx);
++                    return NULL;
++                }
++                ctx_to_m2mctx(ctx)->last = 1;
++            }
+             if (errno != EAGAIN) {
+                 ctx->done = 1;
+                 if (errno != EPIPE)
+@@ -396,16 +408,29 @@ dequeue:
+             return NULL;
+         }
+ 
++        /* msm_vidc: an empty picture is one that isn't shown (VP9), or the end of the
++         * stream before a change if it is marked last */
++        if (ctx_to_m2mctx(ctx)->use_dmabuf && !V4L2_TYPE_IS_OUTPUT(ctx->type) &&
++            !(V4L2_TYPE_IS_MULTIPLANAR(buf.type) ? buf.m.planes[0].bytesused : buf.bytesused) &&
++            !(ctx_to_m2mctx(ctx)->draining && (buf.flags & V4L2_BUF_FLAG_LAST))) {
++            if (buf.flags & V4L2_BUF_FLAG_LAST)
++                v4l2_start_decode(ctx);
++            ff_v4l2_buffer_enqueue(&ctx->buffers[buf.index]);
++            return NULL;
++        }
++
+         if (ctx_to_m2mctx(ctx)->draining && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
+             int bytesused = V4L2_TYPE_IS_MULTIPLANAR(buf.type) ?
+                             buf.m.planes[0].bytesused : buf.bytesused;
+             if (bytesused == 0) {
++                ctx->buffers[buf.index].status = V4L2BUF_AVAILABLE;     /* queued again by a flush */
++                ctx_to_m2mctx(ctx)->last = 1;
+                 ctx->done = 1;
+                 return NULL;
+             }
+ #ifdef V4L2_BUF_FLAG_LAST
+             if (buf.flags & V4L2_BUF_FLAG_LAST)
+-                ctx->done = 1;
++                ctx->done = ctx_to_m2mctx(ctx)->last = 1;
+ #endif
+         }
+ 
+@@ -416,6 +441,9 @@ dequeue:
              memcpy(avbuf->planes, planes, sizeof(planes));
              avbuf->buf.m.planes = avbuf->planes;
          }
@@ -295,7 +564,7 @@ index be1df37..10670ef 100644
          return avbuf;
      }
  
-@@ -444,7 +447,7 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
+@@ -444,7 +472,7 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
  static int v4l2_release_buffers(V4L2Context* ctx)
  {
      struct v4l2_requestbuffers req = {
@@ -304,7 +573,7 @@ index be1df37..10670ef 100644
          .type = ctx->type,
          .count = 0, /* 0 -> unmaps buffers from the driver */
      };
-@@ -458,6 +461,8 @@ static int v4l2_release_buffers(V4L2Context* ctx)
+@@ -458,6 +486,8 @@ static int v4l2_release_buffers(V4L2Context* ctx)
              if (p->mm_addr && p->length)
                  if (munmap(p->mm_addr, p->length) < 0)
                      av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
@@ -313,7 +582,7 @@ index be1df37..10670ef 100644
          }
      }
  
-@@ -485,6 +490,11 @@ static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfm
+@@ -485,6 +515,11 @@ static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfm
      if (ret)
          return AVERROR(EINVAL);
  
@@ -325,7 +594,7 @@ index be1df37..10670ef 100644
      return 0;
  }
  
-@@ -727,7 +737,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+@@ -727,7 +762,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
  
      memset(&req, 0, sizeof(req));
      req.count = ctx->num_buffers;
@@ -349,7 +618,7 @@ index 07c7500..aae9b7f 100644
          s->capture.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
          s->output.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
-index 4ba33dc..acc061e 100644
+index 4ba33dc..77fa318 100644
 --- a/libavcodec/v4l2_m2m.h
 +++ b/libavcodec/v4l2_m2m.h
 @@ -32,6 +32,8 @@
@@ -373,8 +642,25 @@ index 4ba33dc..acc061e 100644
  
      /* the codec context queues */
      V4L2Context capture;
+@@ -56,8 +63,16 @@ typedef struct V4L2m2mContext {
+ 
+     /* null frame/packet received */
+     int draining;
++    int last;               /* the last picture of a drain has been taken from the driver */
+     AVPacket buf_pkt;
+ 
++    /* The driver hands back a picture's timestamp but not its duration. A
++     * player that gets 0 takes the picture for over as soon as it is due
++     * (Firefox showed every second one): keep them by timestamp. */
++    struct { int64_t pts, duration; } dur[64];
++    unsigned dur_n;
++    int64_t dur_last;
++
+     /* Reference to a frame. Only used during encoding */
+     AVFrame *frame;
+ 
 diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
-index ba1fe76..9714e61 100644
+index ba1fe76..fa5b36a 100644
 --- a/libavcodec/v4l2_m2m_dec.c
 +++ b/libavcodec/v4l2_m2m_dec.c
 @@ -66,6 +66,16 @@ static int v4l2_try_start(AVCodecContext *avctx)
@@ -394,3 +680,87 @@ index ba1fe76..9714e61 100644
      /* 3. set the crop parameters */
      selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
      selection.r.height = avctx->coded_height;
+@@ -140,6 +150,10 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     V4L2Context *const output = &s->output;
+     int ret;
+ 
++    /* the last picture is out: waiting for another one would never end */
++    if (s->draining && s->last)
++        return AVERROR_EOF;
++
+     if (!s->buf_pkt.size) {
+         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
+         if (ret < 0) {
+@@ -172,7 +186,17 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     }
+ 
+ dequeue:
+-    return ff_v4l2_context_dequeue_frame(capture, frame, -1);
++    /* With room for more packets don't wait for long: the decoder may need them
++     * before it gives a picture (msm_vidc after a flush). */
++    if (!s->draining && !s->buf_pkt.size)
++        for (int i = 0; i < output->num_buffers; i++)
++            if (output->buffers[i].status == V4L2BUF_AVAILABLE)
++                return ff_v4l2_context_dequeue_frame(capture, frame, 4);
++    ret = ff_v4l2_context_dequeue_frame(capture, frame, s->use_dmabuf ? 500 : -1);
++    /* a picture that isn't shown came; or the driver is stuck: an error, not a hang */
++    for (int i = 0; ret == AVERROR(EAGAIN) && s->draining && !s->last && i < 60; i++)
++        ret = ff_v4l2_context_dequeue_frame(capture, frame, 100);
++    return ret == AVERROR(EAGAIN) && s->draining ? AVERROR_EOF : ret;
+ fail:
+     av_packet_unref(&s->buf_pkt);
+     return ret;
+@@ -215,6 +239,45 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+     return v4l2_prepare_decoder(s);
+ }
+ 
++/* After a seek, or to go on after the end: the decoder finishes what it has been
++ * given, those pictures are dropped, then it is started again (V4L2 stateful
++ * decoder, "drain"; msm_vidc doesn't come back from a STREAMOFF of both queues). It decodes
++ * a full input queue in some 20 ms. */
++static av_cold void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
++    struct v4l2_decoder_cmd cmd = { .cmd = V4L2_DEC_CMD_START };
++    AVFrame *frame;
++
++    av_packet_unref(&s->buf_pkt);
++    s->dur_n = 0;
++    s->dur_last = 0;
++    if (!s->capture.streamon || !(frame = av_frame_alloc()))
++        return;
++    if (!s->draining)
++        ff_v4l2_context_enqueue_packet(&s->output, &s->buf_pkt);        /* empty: stop */
++    for (int left = 60; !s->last && left; left--) {
++        ff_v4l2_context_dequeue_frame(&s->capture, frame, 20);
++        av_frame_unref(frame);
++    }
++    av_frame_free(&frame);
++    /* The picture queue has to start anew as well: with the start command alone the
++     * firmware's second H.264 restart stalls. */
++    ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMOFF);
++    for (int k = 0; k < s->capture.num_buffers; k++) {
++        V4L2Buffer *b = &s->capture.buffers[k];
++        if (b->status == V4L2BUF_IN_DRIVER)
++            b->status = V4L2BUF_AVAILABLE;
++        if (b->status == V4L2BUF_AVAILABLE)
++            ff_v4l2_buffer_enqueue(b);
++    }
++    if (ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMON) < 0 || ioctl(s->fd, VIDIOC_DECODER_CMD, &cmd) < 0)
++        av_log(avctx, AV_LOG_WARNING, "flush: start: %s\n", av_err2str(AVERROR(errno)));
++    s->draining = s->last = s->capture.done = s->output.done = 0;
++    s->dur_n = 0;
++    s->dur_last = 0;
++}
++
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+     return ff_v4l2_m2m_codec_end(avctx->priv_data);
+@@ -249,6 +312,7 @@ static const AVOption options[] = {
+         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
++        .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
+         .bsfs           = bsf_name, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
