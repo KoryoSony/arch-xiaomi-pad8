@@ -471,7 +471,7 @@ These are the things that broke the first boots of yupei, in order:
     via charge_interface/charge_enable in battery-guard, re-enabled on unplug.
 50. **UFS power**: clkgate_enable, clkscale_enable and auto_hibern8 5000
     (µs), as Xiaomi's init.target.rc sets them (qcom-power-tune).
-51. **Cameras**: no libcamera/CamX. A direct user of Qualcomm's driver (not in this repository) drives /dev/video0
+51. **Cameras**: no libcamera/CamX. `camera/cam.h` uses Qualcomm's driver directly and drives /dev/video0
     (CRM), /dev/video1 (sync/mem) and the v4l-subdevs directly: sensor ->
     CSIPHY -> IFE-lite RDI0, 10-bit packed Bayer into dma-bufs. This kernel
     leaves CSID path cfg1 to user space (CAM_IFE_CSID_CAP_SKIP_PATH_CFG1), so
@@ -479,7 +479,10 @@ These are the things that broke the first boots of yupei, in order:
     0x510 = 1<<15. Subdev nodes come in any order: pick the sensor by
     slot_info. Back OV13B10 id 0x0d42 (BGGR) + CN3927V lens motor (slave
     0x18, position register 3), front OV08D10 id 0x5608 (RGGB). Stop the ISP
-    before the sensor. Colour is done on the GPU from Xiaomi's tuning files.
+    before the sensor. Colour is done on the GPU
+    (`camera/isp.h`) from Xiaomi's tuning files, read from the ROM at build time.
+    `yupei-camerad` writes the picture into two v4l2loopback devices, so every
+    program sees ordinary cameras; the real one runs only while a program looks.
 
 54. **Touch chip at rest**: after 500 ms without a touch `yupei-touchd` sends the
     chip's idle commands as HyperOS does (1071=1, 250 ms later 1000=1) and wakes it

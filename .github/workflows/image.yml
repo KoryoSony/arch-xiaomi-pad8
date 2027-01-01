@@ -1,0 +1,81 @@
+# Builds the installable image from this repository alone, on a fresh machine.
+name: Image
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Put the files into a draft release with this tag (empty: only build)"
+        default: ""
+permissions:
+  contents: read
+env:
+  OTA: https://cdnorg.d.miui.com/OS4.0.11.0.XPZCNXM/yupei-ota_full-OS4.0.11.0.XPZCNXM-user-17.0-15908b094e.zip
+  RUN: docker run --rm --privileged -e LOW_DISK=1 -e REUSE=1 -v /mnt/port:/port yupei-build-arm64
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build environment
+        run: bash .github/prepare.sh
+      - name: Stock partitions
+        run: $RUN bash -c 'python3 -I tools/fetch-stock.py "$0" work/rom && ./build.sh stock work/rom && rm -r work/rom' "$OTA"
+      - name: Kernel
+        run: $RUN bash -c './build.sh kernel && ./build.sh kmi'
+      - name: Pack
+        run: |
+          sudo tar -C /mnt/port --zstd -cf "$RUNNER_TEMP/kernel.tar.zst" out/Image out/Module.symvers out/kernel.config out/kernel.release \
+              work/kernel-stage work/kernel/lib/fonts/font_8x16.c
+      - uses: actions/upload-artifact@v4
+        with: { name: part-kernel, path: "${{ runner.temp }}/kernel.tar.zst", compression-level: 0, retention-days: 5 }
+  parts:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: mesa, run: mesa/build-mesa.sh }
+          - { name: ffmpeg, run: ffmpeg/build-ffmpeg.sh }
+          - { name: mutter, run: mutter/build-mutter.sh }
+          - { name: small, run: "qbootctl/build-qbootctl.sh && pd-mapper/build-pd-mapper.sh && fastrpc/build-fastrpc.sh && audioreach/build-audioreach.sh" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build environment
+        run: bash .github/prepare.sh
+      - name: Build
+        run: $RUN bash -ec 'mkdir -p out work; ${{ matrix.run }}'
+      - name: Pack
+        run: sudo tar -C /mnt/port --zstd -cf "$RUNNER_TEMP/${{ matrix.name }}.tar.zst" out
+      - uses: actions/upload-artifact@v4
+        with: { name: "part-${{ matrix.name }}", path: "${{ runner.temp }}/${{ matrix.name }}.tar.zst", compression-level: 0, retention-days: 5 }
+  image:
+    needs: [kernel, parts]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build environment
+        run: bash .github/prepare.sh
+      - uses: actions/download-artifact@v4
+        with: { pattern: part-*, path: "${{ runner.temp }}/parts", merge-multiple: true }
+      - name: Stock partitions
+        run: |
+          for f in "$RUNNER_TEMP"/parts/*.tar.zst; do sudo tar -C /mnt/port --zstd -xf "$f"; rm "$f"; done
+          $RUN bash -c 'python3 -I tools/fetch-stock.py "$0" work/rom && ./build.sh stock work/rom && rm -r work/rom' "$OTA"
+      - name: Image
+        run: $RUN ./build.sh userspace
+      - name: Check
+        run: |
+          $RUN bash tools/check-image.sh
+          df -h /mnt/port; ls -la /mnt/port/out/release
+      - name: Draft release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes "draft" /mnt/port/out/release/*

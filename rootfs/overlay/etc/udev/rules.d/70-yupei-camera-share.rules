@@ -1,0 +1,2 @@
+# v4l2loopback shows itself as a camera only once yupei-camerad fills it, which is after udev looked: say it here, for PipeWire
+SUBSYSTEM=="video4linux", KERNEL=="video50|video51", ENV{ID_V4L_CAPABILITIES}=":capture:"

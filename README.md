@@ -55,8 +55,8 @@ on Xiaomi's 2025 tablet, built on the vendor's own GKI kernel.
 | ✅ | **Volume keys** | |
 | ✅ | **USB-C** | Host and device mode, USB networking for SSH |
 | ✅ | **Power management** | Qualcomm's own CPU/bus tuning (walt, deep idle): ~40 mA with the screen off |
-| ⚠️ | **External displays** | USB-C DisplayPort should work but is untested; Miracast not yet |
-| ❌ | **Cameras** | The driver answers, but no camera program in this repository uses it yet |
+| ✅ | **External displays** | USB-C DisplayPort, plugged in at any time; Miracast not yet |
+| ✅ | **Cameras** | Front and back, 1080p30 with Xiaomi's colour tuning, in every program: GNOME's Camera app, browsers, calls, OBS |
 | ✅ | **Focus Pen** | Position, pressure, tilt, hover, charging, air mouse |
 | ✅ | **Keyboard cover** | Typing and shortcuts work with the Xiaomi keyboard |
 | ✅ | **Suspend** | Suspends (s2idle) 60 s after the screen goes off, 10 s after closing the folio, unless music plays or a computer is on the cable. Power key, folio and charger wake it. If a resume ever fails, suspend switches itself off (`/etc/yupei/no-suspend`) and the ~40 mA screen-off idle is used |
@@ -171,6 +171,10 @@ docker run --rm -it --privileged --platform linux/arm64 \
     ./build.sh all /port/yupei_images_OS4.0.11.0.XPZCNXM.tgz
 ```
 
+No fastboot ROM at hand? `tools/fetch-stock.py` takes just the needed partitions
+out of Xiaomi's full OTA. The images on the Releases page are built that way on
+GitHub's own machines (`.github/workflows/image.yml`), from this repository only.
+
 Components built from source and patched for this device: the kernel
 (Bluetooth patches in `kernel/patches/`), Mesa (Adreno 825), mutter (split
 scanout, 8 bpc), FFmpeg (V4L2 dma-buf + DRM PRIME for the Qualcomm decoder),
@@ -182,7 +186,7 @@ were solved — are in **[docs/PORTING.md](docs/PORTING.md)**.
 
 Port by **koryo**. Built on the work of Arch Linux ARM, the Mesa/Freedreno
 developers, the AudioReach and linux-msm projects, postmarketOS (libssc,
-qbootctl, pd-mapper) and Xiaomi's kernel source release.
+qbootctl, pd-mapper), v4l2loopback and Xiaomi's kernel source release.
 
 Vendor firmware, DSP modules and calibration files are Xiaomi's/Qualcomm's and
 are extracted from the official stock ROM.

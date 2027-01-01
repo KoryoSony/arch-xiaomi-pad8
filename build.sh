@@ -20,6 +20,7 @@ components() {
     have "$OUT/fastrpc.tar.gz" || "$TOP/fastrpc/build-fastrpc.sh"
     have "$OUT/audioreach.tar.gz" || "$TOP/audioreach/build-audioreach.sh"
     "$TOP/audioreach/device-configs.sh"
+    if [ "$DESKTOP" != none ]; then "$TOP/camera/build-camera.sh"; fi
     if [ "$DESKTOP" != none ] && [ "$DESKTOP" != sway ]; then
         mesa_ref=$(sed -n 's/^MESA_REF=\${MESA_REF:-\([0-9a-f]*\)}$/\1/p' "$TOP/mesa/build-mesa.sh")
         if [ "${REUSE:-0}" = 1 ] && [ -s "$OUT/mesa-yupei.tar.zst" ] &&

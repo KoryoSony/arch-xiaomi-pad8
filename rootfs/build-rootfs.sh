@@ -75,7 +75,7 @@ case $DESKTOP in
     none) ;;
     sway) packages+=(sway foot wofi seatd) ;;
     gnome) packages+=(gdm gnome-initial-setup rtkit gnome-shell gnome-session gnome-keyring gnome-control-center gnome-console
-                      nautilus gnome-text-editor gnome-backgrounds pipewire wireplumber fastfetch gst-plugins-base gst-libav
+                      nautilus snapshot gst-plugin-pipewire gst-plugins-good xdg-desktop-portal-gnome gnome-text-editor gnome-backgrounds pipewire wireplumber fastfetch gst-plugins-base gst-libav
                       vulkan-tools mesa-utils glib2-devel python-gobject
                       adwaita-icon-theme noto-fonts noto-fonts-cjk noto-fonts-emoji iio-sensor-proxy libssc
                       evolution-data-server) ;;  # libecal: the shell calendar server (else retried every 10 s)
@@ -187,7 +187,7 @@ install -Dm644 "$STOCK/vendor/bin/init.kernel.post_boot-tuna_default_2_3_2_1.sh"
     "$ROOTFS/usr/lib/yupei/vendor/init.kernel.post_boot-tuna_default_2_3_2_1.sh"
 
 # On-device helpers (tools/build-tools.sh, qbootctl/build-qbootctl.sh), if built.
-for t in kmstest kmsatomic kmsprops thp-capture yupei-touchd yupei-input-boost yupei-powerkey yupei-bootlog yupei-led yupei-present yupei-present-gnome pd-mapper qrtr-lookup; do
+for t in yupei-camerad kmstest kmsatomic kmsprops thp-capture yupei-touchd yupei-input-boost yupei-powerkey yupei-bootlog yupei-led yupei-present yupei-present-gnome pd-mapper qrtr-lookup; do
     [ -f "$OUT/$t" ] && install -Dm755 "$OUT/$t" "$ROOTFS/usr/local/bin/$t"
 done
 # qbootctl: the real binary is private; /usr/local/bin/qbootctl (overlay) is a
@@ -241,6 +241,10 @@ cp -a "$STOCK/vendor/etc/wifi" "$ROOTFS/vendor/etc/"
 # Libraries unpacked above (FastRPC, AudioReach in /usr/local/lib): into the
 # loader cache, or the DSP daemons fail to find them early in the first boot.
 ldconfig -r "$ROOTFS"
+
+# Every tablet makes its own id and SSH host keys at the first start.
+: > "$ROOTFS/etc/machine-id"
+rm -f "$ROOTFS"/var/lib/dbus/machine-id "$ROOTFS"/etc/ssh/ssh_host_*
 
 # The image is packed by tools/pack-rootfs.sh, after tools/mkimages.sh: a
 # dual-boot rootfs carries its own recovery.img (see /usr/lib/yupei/dualboot).

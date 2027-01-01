@@ -13,4 +13,4 @@ cd "$B"
 sudo -u builder makepkg -s --noconfirm --nocheck --skippgpcheck
 cp "$B"/mutter-*.pkg.tar.* "$OUT/"
 ls -la "$OUT"/mutter-*.pkg.tar.*
-[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$B"
+if [ "${LOW_DISK:-0}" = 1 ]; then rm -rf "$B"; fi

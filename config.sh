@@ -19,6 +19,10 @@ KERNEL_SERIES=6.6                  # the stock ROM's vendor modules must be buil
 CLANG_VERSION=r510928
 CLANG_URL=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VERSION}.tar.gz
 
+# Camera devices for all programs (kernel/build-kernel.sh, camera/)
+V4L2LOOPBACK_REPO=https://github.com/v4l2loopback/v4l2loopback
+V4L2LOOPBACK_TAG=v0.15.1
+
 ALARM_ROOTFS_URL=http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
 ROOTFS_IMAGE_SIZE=8G               # grown to fill userdata on first boot
 

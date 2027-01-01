@@ -71,5 +71,5 @@ autobuild pipewire-plugin
 # Our own PAL sink list replaces it (rootfs/overlay/etc/pipewire/pipewire.conf.d).
 rm -f "$D/usr/share/pipewire/pipewire.conf.d/pw-pal-plugin.conf"
 tar -C "$D" -czf "$OUT/audioreach.tar.gz" .
-[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$A" "$D"
+if [ "${LOW_DISK:-0}" = 1 ]; then rm -rf "$A" "$D"; fi
 echo "audioreach: $OUT/audioreach.tar.gz"

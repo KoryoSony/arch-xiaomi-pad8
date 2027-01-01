@@ -1,0 +1,18 @@
+[Unit]
+Description=Front and back camera for all programs
+ConditionPathExists=/sys/module/v4l2loopback
+# not for the login screen and the first setup
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/local/bin/yupei-camerad
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=5min
+# 77: this user has no right to the cameras; trying again every 2 s would not help
+RestartPreventExitStatus=77
+Slice=background.slice
+
+[Install]
+WantedBy=graphical-session.target

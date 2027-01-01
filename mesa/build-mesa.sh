@@ -36,5 +36,5 @@ rm -rf "$WORK/mesa-dest"
 DESTDIR="$WORK/mesa-dest" ninja -C "$WORK/mesa-build" install
 tar -C "$WORK/mesa-dest" -cf - opt | zstd -q -f -o "$OUT/mesa-yupei.tar.zst"
 git -C "$SRC" log -1 --format='mesa %h %cd' > "$OUT/mesa-yupei.version"
-[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$WORK/mesa-build" "$WORK/mesa-dest"
+if [ "${LOW_DISK:-0}" = 1 ]; then rm -rf "$WORK/mesa-build" "$WORK/mesa-dest"; fi
 echo "mesa: $OUT/mesa-yupei.tar.zst ($(cat "$OUT/mesa-yupei.version"))"

@@ -113,6 +113,12 @@ KVER=$(cat "$KOUT/include/config/kernel.release")
 STAGE=$WORK/kernel-stage
 rm -rf "$STAGE"
 "${MAKE[@]}" INSTALL_MOD_PATH="$STAGE" INSTALL_MOD_STRIP=1 modules_install
+# v4l2loopback: the cameras as ordinary V4L2 devices (filled by camera/camerad.c)
+LB=$WORK/v4l2loopback
+[ -d "$LB/.git" ] || git clone --depth 1 --branch "$V4L2LOOPBACK_TAG" "$V4L2LOOPBACK_REPO" "$LB"
+"${MAKE[@]}" M="$LB" modules
+mkdir -p "$STAGE/lib/modules/$KVER/updates"
+llvm-strip --strip-debug -o "$STAGE/lib/modules/$KVER/updates/v4l2loopback.ko" "$LB/v4l2loopback.ko"
 rm -f "$STAGE/lib/modules/$KVER/build" "$STAGE/lib/modules/$KVER/source"
 
 cp "$KOUT/arch/arm64/boot/Image" "$OUT/Image"
@@ -121,5 +127,5 @@ cp "$KOUT/.config" "$OUT/kernel.config"
 echo "$KVER" > "$OUT/kernel.release"
 # LOW_DISK=1: drop the object tree (~4 GB); everything later steps need was
 # copied out above (a rebuild then starts from scratch).
-[ "${LOW_DISK:-0}" = 1 ] && rm -rf "$KOUT"
+if [ "${LOW_DISK:-0}" = 1 ]; then rm -rf "$KOUT"; fi
 echo "kernel $KVER built: $OUT/Image"
