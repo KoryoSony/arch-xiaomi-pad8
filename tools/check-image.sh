@@ -5,10 +5,17 @@ set -euo pipefail
 . "$(dirname "$0")/../config.sh"
 R=$WORK/rootfs bad=0
 say() { echo "NOT CLEAN: $*" >&2; bad=1; }
-for f in "$R"/etc/ssh/ssh_host_* "$R"/root/.ssh "$R"/home/*/.ssh "$R"/etc/NetworkManager/system-connections/* \
+for f in "$R"/etc/ssh/ssh_host_* "$R"/home/*/.ssh "$R"/etc/NetworkManager/system-connections/* \
          "$R"/var/lib/bluetooth/* "$R"/root/.*_history "$R"/home/*/.*_history "$R"/var/log/journal/* "$R"/var/lib/systemd/linger/*; do
     [ -e "$f" ] && say "${f#"$R"}"
 done
+# systemd (tmpfiles.d/provision.conf) makes an empty /root/.ssh by itself; anything inside it is a key.
+if [ -L "$R/root/.ssh" ]; then say "/root/.ssh is a link"
+elif [ -d "$R/root/.ssh" ]; then
+    inside=$(find "$R/root/.ssh" -mindepth 1)
+    [ -z "$inside" ] || say "in /root/.ssh: ${inside//"$R"/}"
+elif [ -e "$R/root/.ssh" ]; then say "/root/.ssh"
+fi
 [ "$(ls "$R/home")" = alarm ] || say "home folders: $(ls "$R/home" | tr '\n' ' ')"
 [ ! -s "$R/etc/machine-id" ] || grep -qx uninitialized "$R/etc/machine-id" || say "/etc/machine-id"
 awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "alarm" { print $1 }' "$R/etc/passwd" | grep . && say "extra users"
